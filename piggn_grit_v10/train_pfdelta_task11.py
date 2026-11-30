@@ -79,6 +79,37 @@ def state_error_report(model: PiGnnGritV10, cache: GraphTopologyCache, max_cases
     return {k: (acc[k] / counts[k] if counts[k] else float("nan")) for k in acc}
 
 
+CHECKPOINT_EVERY = 3
+PROGRESS_EVERY_STEPS = 50
+PROGRESS_EVERY_SECONDS = 60.0
+
+
+def _save_checkpoint(
+    *,
+    path: Path,
+    model: PiGnnGritV10,
+    cfg: PiGnnGritConfig,
+    seed: int,
+    epoch: int,
+    epochs: int,
+    rpe_norm: RpeNormStats | None,
+    val_pbl: float | None = None,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "model": model.state_dict(),
+        "config": cfg,
+        "seed": seed,
+        "epoch": epoch,
+        "epochs": epochs,
+        "rpe_norm": _rpe_norm_state(rpe_norm),
+    }
+    if val_pbl is not None:
+        payload["val_pbl_mean"] = float(val_pbl)
+    torch.save(payload, path)
+    print(f"wrote {path}", flush=True)
+
+
 def train_one_seed(
     *,
     seed: int,
@@ -102,21 +133,26 @@ def train_one_seed(
     order = np.arange(n_train)
     batch_size = max(1, int(batch_size))
     micro_batch = max(1, min(int(micro_batch), batch_size))
+    seed_dir = out_dir / f"seed_{seed}"
+    seed_dir.mkdir(parents=True, exist_ok=True)
+    n_steps_est = max(1, (n_train + batch_size - 1) // batch_size)
 
     import time as _time
 
-    t_seed = _time.perf_counter()
     for epoch in range(1, epochs + 1):
         t_ep = _time.perf_counter()
+        last_progress = t_ep
         np.random.shuffle(order)
         running = 0.0
         sum_pq = sum_pv = sum_sl = sum_phys = 0.0
         n_steps = 0
         n_seen = 0
+        last_step_loss = 0.0
         # Effective batch_size via accumulation; micro_batch is the CUDA forward width.
         for static, x0, target in train_cache.iter_same_topo_batches(order, batch_size):
             opt.zero_grad(set_to_none=True)
             bs_total = int(x0.shape[0])
+            step_loss_acc = 0.0
             for start in range(0, bs_total, micro_batch):
                 xb = x0[start : start + micro_batch]
                 tb = target[start : start + micro_batch]
@@ -134,25 +170,48 @@ def train_one_seed(
                 l_phys = power_physics_loss(pred, static.ybus)
                 loss = parts["sup"] + lambda_physics * l_phys
                 (loss * (xb.shape[0] / bs_total)).backward()
-                running += float(loss.detach()) * int(xb.shape[0])
-                sum_pq += float(parts["PQ"]) * int(xb.shape[0])
-                sum_pv += float(parts["PV"]) * int(xb.shape[0])
-                sum_sl += float(parts["Slack"]) * int(xb.shape[0])
-                sum_phys += float(l_phys) * int(xb.shape[0])
+                w = int(xb.shape[0])
+                running += float(loss.detach()) * w
+                sum_pq += float(parts["PQ"].detach()) * w
+                sum_pv += float(parts["PV"].detach()) * w
+                sum_sl += float(parts["Slack"].detach()) * w
+                sum_phys += float(l_phys.detach()) * w
+                step_loss_acc += float(loss.detach()) * w
             opt.step()
             n_steps += 1
             n_seen += bs_total
+            last_step_loss = step_loss_acc / max(bs_total, 1)
+            now = _time.perf_counter()
+            if (
+                n_steps == 1
+                or n_steps % PROGRESS_EVERY_STEPS == 0
+                or now - last_progress >= PROGRESS_EVERY_SECONDS
+            ):
+                elapsed = now - t_ep
+                eta = elapsed / max(n_steps, 1) * max(n_steps_est - n_steps, 0)
+                print(
+                    f"  seed {seed} epoch {epoch} step {n_steps}/{n_steps_est} "
+                    f"({bs_total} cases; {n_seen}/{n_train} done)  "
+                    f"train {last_step_loss:.4f}  "
+                    f"elapsed {elapsed:.0f}s  ETA {eta:.0f}s",
+                    flush=True,
+                )
+                last_progress = now
         if n_seen != n_train:
             raise RuntimeError(f"epoch covered {n_seen} != {n_train} train scenarios")
 
         ep_s = _time.perf_counter() - t_ep
-        if epoch == 1 or epoch % 10 == 0 or epoch == epochs:
-            mean_loss = running / max(n_train, 1)
-            inv = 1.0 / max(n_train, 1)
+        # Match TPGT: val PBL + checkpoint every 3 epochs (and epoch 1 / final).
+        report_pbl = epoch == 1 or epoch % CHECKPOINT_EVERY == 0 or epoch == epochs
+        val_mean: float | None = None
+        mean_loss = running / max(n_train, 1)
+        inv = 1.0 / max(n_train, 1)
+        if report_pbl:
             if val_cache is not None:
                 t_val = _time.perf_counter()
                 val_stats = split_pbl_report(model, val_cache)
                 val_s = _time.perf_counter() - t_val
+                val_mean = float(val_stats["pbl_mean"])
                 pbl_note = (
                     f"val_PBL mean={val_stats['pbl_mean']:.6g} "
                     f"max={val_stats['pbl_max']:.6g} p95={val_stats['pbl_p95']:.6g} "
@@ -160,7 +219,6 @@ def train_one_seed(
                 )
             else:
                 pbl_note = "val_PBL=n/a"
-            # Remaining train time ≈ ep_s × leftover epochs (val cost folded into those epochs).
             remain_min = ep_s * (epochs - epoch) / 60.0
             print(
                 f"seed {seed}  epoch {epoch:3d}/{epochs}  {ep_s:.1f}s/ep  "
@@ -170,22 +228,43 @@ def train_one_seed(
                 f"{pbl_note}",
                 flush=True,
             )
+            _save_checkpoint(
+                path=seed_dir / f"epoch_{epoch:03d}.pt",
+                model=model,
+                cfg=cfg,
+                seed=seed,
+                epoch=epoch,
+                epochs=epochs,
+                rpe_norm=rpe_norm,
+                val_pbl=val_mean,
+            )
+            _save_checkpoint(
+                path=seed_dir / "last.pt",
+                model=model,
+                cfg=cfg,
+                seed=seed,
+                epoch=epoch,
+                epochs=epochs,
+                rpe_norm=rpe_norm,
+                val_pbl=val_mean,
+            )
         else:
-            # Heartbeat every epoch so Colab never looks hung.
-            print(f"seed {seed}  epoch {epoch:3d}/{epochs}  {ep_s:.1f}s/ep", flush=True)
+            print(
+                f"seed {seed}  epoch {epoch:3d}/{epochs}  {ep_s:.1f}s/ep  "
+                f"loss={mean_loss:.6g}",
+                flush=True,
+            )
 
-    ckpt = out_dir / f"seed_{seed}_last.pt"
-    torch.save(
-        {
-            "model": model.state_dict(),
-            "config": cfg,
-            "seed": seed,
-            "epochs": epochs,
-            "rpe_norm": _rpe_norm_state(rpe_norm),
-        },
-        ckpt,
+    # Always keep a top-level alias like earlier runs.
+    _save_checkpoint(
+        path=out_dir / f"seed_{seed}_last.pt",
+        model=model,
+        cfg=cfg,
+        seed=seed,
+        epoch=epochs,
+        epochs=epochs,
+        rpe_norm=rpe_norm,
     )
-    print(f"wrote {ckpt}", flush=True)
     return model
 
 
