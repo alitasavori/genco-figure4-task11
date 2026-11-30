@@ -51,6 +51,7 @@ def train_one_seed(
     epochs: int,
     lr: float,
     lambda_physics: float,
+    batch_size: int,
     out_dir: Path,
     scales: dict[str, float],
 ) -> PiGnnGritV10:
@@ -60,24 +61,30 @@ def train_one_seed(
     opt = torch.optim.AdamW(model.parameters(), lr=lr)
     n_train = int(train_cache.split.count)
     order = np.arange(n_train)
+    batch_size = max(1, int(batch_size))
 
     for epoch in range(1, epochs + 1):
         np.random.shuffle(order)
         running = 0.0
         parts_last = None
         l_phys_last = 0.0
-        for idx in order:
-            g = train_cache.graph_at(int(idx))
+        # Single-graph forward; batch_size = gradient accumulation over scenarios.
+        for start in range(0, n_train, batch_size):
+            batch_idx = order[start : start + batch_size]
             opt.zero_grad(set_to_none=True)
-            pred = model(g)
-            parts = supervised_loss_components(pred, g.target, g.types, scales)
-            l_phys = power_physics_loss(pred, g.ybus)
-            loss = parts["sup"] + lambda_physics * l_phys
-            loss.backward()
+            batch_loss = 0.0
+            for idx in batch_idx:
+                g = train_cache.graph_at(int(idx))
+                pred = model(g)
+                parts = supervised_loss_components(pred, g.target, g.types, scales)
+                l_phys = power_physics_loss(pred, g.ybus)
+                loss = parts["sup"] + lambda_physics * l_phys
+                (loss / len(batch_idx)).backward()
+                batch_loss += loss.detach().item()
+                parts_last = parts
+                l_phys_last = float(l_phys)
             opt.step()
-            running += loss.detach().item()
-            parts_last = parts
-            l_phys_last = float(l_phys)
+            running += batch_loss
 
         if epoch == 1 or epoch % 10 == 0 or epoch == epochs:
             mean_loss = running / max(n_train, 1)
@@ -124,6 +131,7 @@ def main() -> None:
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--out", type=Path, default=Path("results/piggn_grit_v10_case57_pfdelta"))
     p.add_argument("--data-fraction", type=float, default=None)
+    p.add_argument("--batch-size", type=int, default=None, help="Gradient-accumulation batch size")
     p.add_argument("--seeds", type=str, default="", help="Comma-separated seeds (default 0,1,2)")
     p.add_argument("--rpe-norm", action="store_true", help="Normalize RPE from train topologies")
     args = p.parse_args()
@@ -134,17 +142,25 @@ def main() -> None:
         os.environ["PIGGN_SEEDS"] = args.seeds
     if args.epochs is not None:
         os.environ["PIGGN_EPOCHS"] = str(args.epochs)
+    if args.batch_size is not None:
+        os.environ["PIGGN_BATCH_SIZE"] = str(args.batch_size)
 
     fraction = parse_data_fraction()
     epochs = args.epochs if args.epochs is not None else parse_epochs()
     seeds = parse_seeds()
+    batch_size = (
+        args.batch_size
+        if args.batch_size is not None
+        else int(os.environ.get("PIGGN_BATCH_SIZE", "32"))
+    )
     device = torch.device(args.device)
     args.out.mkdir(parents=True, exist_ok=True)
     scales = {"P": 1.0, "Q": 1.0, "V": 0.01, "theta": 0.1}
 
     print(
         f"device={device}  epochs={epochs}  seeds={seeds}  "
-        f"data_fraction={fraction}  lambda_physics={args.lambda_physics}",
+        f"data_fraction={fraction}  batch_size={batch_size}  "
+        f"lambda_physics={args.lambda_physics}",
         flush=True,
     )
 
@@ -173,6 +189,7 @@ def main() -> None:
             epochs=epochs,
             lr=args.lr,
             lambda_physics=args.lambda_physics,
+            batch_size=batch_size,
             out_dir=args.out,
             scales=scales,
         )
