@@ -119,6 +119,7 @@ def train_one_seed(
     seed: int,
     train_cache: GraphTopologyCache,
     val_cache: GraphTopologyCache | None,
+    test_caches: dict[str, GraphTopologyCache],
     device: torch.device,
     epochs: int,
     lr: float,
@@ -128,7 +129,7 @@ def train_one_seed(
     out_dir: Path,
     scales: dict[str, float],
     rpe_norm: RpeNormStats | None,
-) -> PiGnnGritV10:
+) -> tuple[PiGnnGritV10, dict[str, dict[str, float]]]:
     set_seed(seed)
     cfg = PiGnnGritConfig()
     model = PiGnnGritV10(cfg).to(device)
@@ -139,7 +140,18 @@ def train_one_seed(
     micro_batch = max(1, min(int(micro_batch), batch_size))
     seed_dir = out_dir / f"seed_{seed}"
     seed_dir.mkdir(parents=True, exist_ok=True)
+    fig_dir = out_dir / "results"
+    fig_dir.mkdir(parents=True, exist_ok=True)
     n_steps_est = max(1, (n_train + batch_size - 1) // batch_size)
+    pbl_history: list[dict[str, float]] = []
+    last_test: dict[str, dict[str, float]] = {}
+    print(f"[piggn] checkpoints → {seed_dir.resolve()}", flush=True)
+    print(f"[piggn] figures     → {fig_dir.resolve()}", flush=True)
+    print(
+        f"[piggn] every {CHECKPOINT_EVERY} epochs: val PBL + test PBL + "
+        f"figure4_task1.1_piggn*.png (same cadence as TPGT)",
+        flush=True,
+    )
 
     import time as _time
 
@@ -218,24 +230,25 @@ def train_one_seed(
                 val_stats = split_pbl_report(model, val_cache)
                 val_s = _time.perf_counter() - t_val
                 val_mean = float(val_stats["pbl_mean"])
-                pbl_note = (
-                    f"val_PBL mean={val_stats['pbl_mean']:.6g} "
-                    f"max={val_stats['pbl_max']:.6g} p95={val_stats['pbl_p95']:.6g} "
+                val_display = (
+                    f"{val_stats['pbl_mean']:.6f}  "
+                    f"max {val_stats['pbl_max']:.4g} p95 {val_stats['pbl_p95']:.4g} "
                     f"(val {val_s:.1f}s)"
                 )
             else:
-                pbl_note = "val_PBL=n/a"
-            remain_min = ep_s * (epochs - epoch) / 60.0
-            print(
-                f"seed {seed}  epoch {epoch:3d}/{epochs}  {ep_s:.1f}s/ep  "
-                f"~{remain_min:.0f}m left this seed  loss={mean_loss:.6g}  "
-                f"L_PQ={sum_pq * inv:.4g} L_PV={sum_pv * inv:.4g} "
-                f"L_slack={sum_sl * inv:.4g} L_phys(MSE)={sum_phys * inv:.4g} "
-                f"train_PBL={sum_pbl * inv:.4g}  {pbl_note}",
-                flush=True,
+                val_display = "n/a"
+            # TPGT-like epoch line (state / phys / train / val_pbl).
+            epoch_line = (
+                f"seed {seed} epoch {epoch}/{epochs}  "
+                f"epoch_avg state { (sum_pq + sum_pv + sum_sl) * inv:.4f}  "
+                f"phys_w {sum_phys * inv:.4f}  "
+                f"train {mean_loss:.4f}  train_pbl {sum_pbl * inv:.4f}  "
+                f"val_pbl {val_display}  ({ep_s:.1f}s/ep)"
             )
+            print(epoch_line, flush=True)
+            ckpt_path = seed_dir / f"epoch_{epoch:03d}.pt"
             _save_checkpoint(
-                path=seed_dir / f"epoch_{epoch:03d}.pt",
+                path=ckpt_path,
                 model=model,
                 cfg=cfg,
                 seed=seed,
@@ -254,14 +267,43 @@ def train_one_seed(
                 rpe_norm=rpe_norm,
                 val_pbl=val_mean,
             )
+            pbl_history.append(
+                {
+                    "epoch": float(epoch),
+                    "train_pbl": float(sum_pbl * inv),
+                    "val_pbl": float(val_mean) if val_mean is not None else float("nan"),
+                    "loss": float(mean_loss),
+                    "L_phys_mse": float(sum_phys * inv),
+                }
+            )
+            (seed_dir / "pbl_history.json").write_text(
+                json.dumps(pbl_history, indent=2), encoding="utf-8"
+            )
+            from piggn_grit_v10.plotting import write_val_pbl_curve
+
+            write_val_pbl_curve(
+                pbl_history,
+                fig_dir / f"seed_{seed}_val_pbl_curve.svg",
+                seed=seed,
+            )
+            if test_caches:
+                last_test = publish_checkpoint(
+                    model=model,
+                    seed=seed,
+                    epoch=epoch,
+                    out_dir=out_dir,
+                    test_caches=test_caches,
+                    epoch_line=epoch_line,
+                )
         else:
             print(
-                f"seed {seed}  epoch {epoch:3d}/{epochs}  {ep_s:.1f}s/ep  "
-                f"loss={mean_loss:.6g}",
+                f"seed {seed} epoch {epoch}/{epochs}  "
+                f"epoch_avg state {(sum_pq + sum_pv + sum_sl) * inv:.4f}  "
+                f"phys_w {sum_phys * inv:.4f}  train {mean_loss:.4f}  "
+                f"({ep_s:.1f}s/ep)",
                 flush=True,
             )
 
-    # Always keep a top-level alias like earlier runs.
     _save_checkpoint(
         path=out_dir / f"seed_{seed}_last.pt",
         model=model,
@@ -271,7 +313,7 @@ def train_one_seed(
         epochs=epochs,
         rpe_norm=rpe_norm,
     )
-    return model
+    return model, last_test
 
 
 def load_test_caches(
@@ -297,20 +339,110 @@ def load_test_caches(
 def evaluate_on_test_caches(
     model: PiGnnGritV10,
     caches: dict[str, GraphTopologyCache],
+    *,
+    verbose: bool = False,
 ) -> dict[str, dict[str, float]]:
     rows: dict[str, dict[str, float]] = {}
     for label, cache in caches.items():
-        print(f"\n=== test {label} ===", flush=True)
         stats = split_pbl_report(model, cache)
-        err = state_error_report(model, cache)
+        err = state_error_report(model, cache) if verbose else {}
         rows[label] = {**stats, **err, "n_scenarios": float(cache.split.count)}
-        print(format_pbl_report(stats, prefix=f"PI-GNN–GRIT {label}"), flush=True)
-        print(
-            f"  scenarios={cache.split.count}  "
-            f"|dV|={err['dV']:.4g} |dθ|={err['dtheta']:.4g} "
-            f"|dQ_pv|={err['dQ_pv']:.4g} |dP_s|={err['dP_slack']:.4g} |dQ_s|={err['dQ_slack']:.4g}",
-            flush=True,
-        )
+        if verbose:
+            print(f"\n=== test {label} ===", flush=True)
+            print(format_pbl_report(stats, prefix=f"PI-GNN–GRIT {label}"), flush=True)
+            print(
+                f"  scenarios={cache.split.count}  "
+                f"|dV|={err['dV']:.4g} |dθ|={err['dtheta']:.4g} "
+                f"|dQ_pv|={err['dQ_pv']:.4g} |dP_s|={err['dP_slack']:.4g} |dQ_s|={err['dQ_slack']:.4g}",
+                flush=True,
+            )
+    return rows
+
+
+def _test_pbl_line(seed: int, epoch: int, rows: dict[str, dict[str, float]]) -> str:
+    """Same one-liner shape as TPGT ``test_pbl_line``."""
+    parts = [f"seed {seed} epoch {epoch} test PBL"]
+    for cat in ("N", "N-1", "N-2", "C2I"):
+        if cat in rows:
+            parts.append(f"  {cat} {rows[cat]['pbl_mean']:.6f}")
+        else:
+            parts.append(f"  {cat} nan")
+    return "".join(parts)
+
+
+def _write_seed_report(seed_dir: Path, epoch: int, filename: str, text: str) -> Path:
+    report_dir = seed_dir / "reports" / f"epoch_{epoch:03d}"
+    report_dir.mkdir(parents=True, exist_ok=True)
+    path = report_dir / filename
+    path.write_text(text if text.endswith("\n") else text + "\n", encoding="utf-8")
+    return path
+
+
+def _update_latest_scores(
+    store_path: Path,
+    seed: int,
+    epoch: int,
+    rows: dict[str, dict[str, float]],
+) -> dict[str, dict[str, dict[str, float]]]:
+    """Persist latest per-seed test PBL for bar-plot aggregation (TPGT summary role)."""
+    payload: dict = {}
+    if store_path.is_file():
+        payload = json.loads(store_path.read_text(encoding="utf-8"))
+    payload[str(seed)] = {
+        "epoch": epoch,
+        "scores": {cat: {"pbl_mean": float(v["pbl_mean"])} for cat, v in rows.items()},
+    }
+    store_path.parent.mkdir(parents=True, exist_ok=True)
+    store_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return {s: info["scores"] for s, info in payload.items()}
+
+
+def publish_checkpoint(
+    *,
+    model: PiGnnGritV10,
+    seed: int,
+    epoch: int,
+    out_dir: Path,
+    test_caches: dict[str, GraphTopologyCache],
+    epoch_line: str,
+) -> dict[str, dict[str, float]]:
+    """TPGT-style checkpoint publish: test PBL → reports → bar plots + archive."""
+    from piggn_grit_v10.plotting import aggregate_pbl_across_seeds, write_piggn_bar_plots
+
+    seed_dir = out_dir / f"seed_{seed}"
+    fig_dir = out_dir / "results"
+    fig_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"  seed {seed} epoch {epoch}: testing held-out N/N-1/N-2/C2I…", flush=True)
+    rows = evaluate_on_test_caches(model, test_caches, verbose=False)
+    line = _test_pbl_line(seed, epoch, rows)
+    print(line, flush=True)
+    _write_seed_report(seed_dir, epoch, "epoch_line.txt", epoch_line)
+    _write_seed_report(seed_dir, epoch, "test_pbl.txt", line)
+    _write_seed_report(
+        seed_dir,
+        epoch,
+        "test_scores.json",
+        json.dumps({"seed": seed, "epoch": epoch, "scores": rows}, indent=2),
+    )
+
+    all_reports = _update_latest_scores(fig_dir / "latest_test_by_seed.json", seed, epoch, rows)
+    scores = aggregate_pbl_across_seeds(all_reports)
+    n_seeds = len(all_reports)
+    archive = out_dir / "bar_plots" / f"seed_{seed}" / f"epoch_{epoch:03d}"
+    print(
+        f"  seed {seed} epoch {epoch}: writing bar plots → {fig_dir.resolve()} "
+        f"(archive {archive})",
+        flush=True,
+    )
+    written = write_piggn_bar_plots(
+        out_dir=fig_dir,
+        scores=scores,
+        n_seeds=n_seeds,
+        archive_dir=archive,
+    )
+    for path in written:
+        print(f"  wrote {path.resolve()}", flush=True)
     return rows
 
 
@@ -424,13 +556,25 @@ def main() -> None:
     train_cache = GraphTopologyCache(train_split, device, rpe_norm=rpe_norm)
     val_cache = GraphTopologyCache(val_split, device, rpe_norm=rpe_norm)
 
-    models: dict[int, PiGnnGritV10] = {}
+    print(
+        "\n=== loading test splits once (full N/N-1/N-2/C2I; reused every checkpoint) ===",
+        flush=True,
+    )
+    test_caches = load_test_caches(data_root, device, rpe_norm)
+    print(
+        f"[piggn] test categories ready: {list(test_caches)}  "
+        f"figures → {(args.out / 'results').resolve()}",
+        flush=True,
+    )
+
+    all_test_reports: dict[str, dict[str, dict[str, float]]] = {}
     for seed in seeds:
         print(f"\n=== training seed {seed} ===", flush=True)
-        models[seed] = train_one_seed(
+        _model, last_test = train_one_seed(
             seed=seed,
             train_cache=train_cache,
             val_cache=val_cache,
+            test_caches=test_caches,
             device=device,
             epochs=epochs,
             lr=args.lr,
@@ -441,16 +585,8 @@ def main() -> None:
             scales=scales,
             rpe_norm=rpe_norm,
         )
-
-    print(
-        "\n=== loading test splits once (full N/N-1/N-2/C2I; not cut by DATA_FRACTION) ===",
-        flush=True,
-    )
-    test_caches = load_test_caches(data_root, device, rpe_norm)
-    all_test_reports: dict[str, dict[str, dict[str, float]]] = {}
-    for seed, model in models.items():
-        print(f"\n=== evaluating seed {seed} on test ===", flush=True)
-        all_test_reports[str(seed)] = evaluate_on_test_caches(model, test_caches)
+        if last_test:
+            all_test_reports[str(seed)] = last_test
 
     meta = {
         "experiment": "PFDelta Task 1.1 IEEE 57",
@@ -464,11 +600,13 @@ def main() -> None:
         "train_valid_disjoint": True,
         "rpe_norm": bool(rpe_norm),
         "test": all_test_reports,
+        "figures": str((args.out / "results").resolve()),
     }
     summary_path = args.out / "pbl_test_summary.json"
     summary_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
     print(f"\n=== PBL summary (p.u. on 100 MVA base) ===", flush=True)
     print(f"wrote {summary_path}", flush=True)
+    print(f"figures → {(args.out / 'results').resolve()}", flush=True)
     print(f"n_train={train_split.count}  n_valid={val_split.count}  fraction={fraction}", flush=True)
     header = f"{'category':<8}  " + "  ".join(f"seed{s}_mean" for s in seeds)
     print(header, flush=True)
@@ -480,22 +618,6 @@ def main() -> None:
             val = all_test_reports.get(str(seed), {}).get(label, {}).get("pbl_mean", float("nan"))
             cells.append(f"{val:.6g}")
         print(f"{label:<8}  " + "  ".join(cells), flush=True)
-
-    from piggn_grit_v10.plotting import aggregate_pbl_across_seeds, write_piggn_bar_plots
-
-    scores = aggregate_pbl_across_seeds(all_test_reports)
-    if scores:
-        print("\n=== comparative bar plots (TPGT-style) ===", flush=True)
-        bar_dir = args.out / "results"
-        archive = args.out / "bar_plots" / "final"
-        write_piggn_bar_plots(
-            out_dir=bar_dir,
-            scores=scores,
-            n_seeds=len(seeds),
-            archive_dir=archive,
-        )
-    else:
-        print("[piggn] no test PBL scores — skipping bar plots", flush=True)
 
 
 if __name__ == "__main__":
