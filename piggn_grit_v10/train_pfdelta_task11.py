@@ -93,6 +93,7 @@ def train_one_seed(
     lr: float,
     lambda_physics: float,
     batch_size: int,
+    micro_batch: int,
     out_dir: Path,
     scales: dict[str, float],
     rpe_norm: RpeNormStats | None,
@@ -104,6 +105,7 @@ def train_one_seed(
     n_train = int(train_cache.split.count)
     order = np.arange(n_train)
     batch_size = max(1, int(batch_size))
+    micro_batch = max(1, min(int(micro_batch), batch_size))
 
     for epoch in range(1, epochs + 1):
         np.random.shuffle(order)
@@ -111,37 +113,41 @@ def train_one_seed(
         sum_pq = sum_pv = sum_sl = sum_phys = 0.0
         n_steps = 0
         n_seen = 0
+        # Effective batch_size via accumulation; micro_batch is the CUDA forward width.
         for static, x0, target in train_cache.iter_same_topo_batches(order, batch_size):
             opt.zero_grad(set_to_none=True)
-            pred = model.forward_batch(
-                x0=x0,
-                types=static.types,
-                edge_attr=static.edge_attr,
-                edge_index=static.edge_index,
-                spectral_rpe=static.spectral_rpe,
-                island_mask=static.island_mask,
-                ground_index=static.ground_index,
-                num_buses=static.num_buses,
-            )
-            parts = supervised_loss_components(pred, target, static.types, scales)
-            l_phys = power_physics_loss(pred, static.ybus)
-            loss = parts["sup"] + lambda_physics * l_phys
-            loss.backward()
+            bs_total = int(x0.shape[0])
+            for start in range(0, bs_total, micro_batch):
+                xb = x0[start : start + micro_batch]
+                tb = target[start : start + micro_batch]
+                pred = model.forward_batch(
+                    x0=xb,
+                    types=static.types,
+                    edge_attr=static.edge_attr,
+                    edge_index=static.edge_index,
+                    spectral_rpe=static.spectral_rpe,
+                    island_mask=static.island_mask,
+                    ground_index=static.ground_index,
+                    num_buses=static.num_buses,
+                )
+                parts = supervised_loss_components(pred, tb, static.types, scales)
+                l_phys = power_physics_loss(pred, static.ybus)
+                loss = parts["sup"] + lambda_physics * l_phys
+                (loss * (xb.shape[0] / bs_total)).backward()
+                running += float(loss.detach()) * int(xb.shape[0])
+                sum_pq += float(parts["PQ"]) * int(xb.shape[0])
+                sum_pv += float(parts["PV"]) * int(xb.shape[0])
+                sum_sl += float(parts["Slack"]) * int(xb.shape[0])
+                sum_phys += float(l_phys) * int(xb.shape[0])
             opt.step()
-            bs = int(x0.shape[0])
-            running += float(loss.detach()) * bs
-            sum_pq += float(parts["PQ"])
-            sum_pv += float(parts["PV"])
-            sum_sl += float(parts["Slack"])
-            sum_phys += float(l_phys)
             n_steps += 1
-            n_seen += bs
+            n_seen += bs_total
         if n_seen != n_train:
             raise RuntimeError(f"epoch covered {n_seen} != {n_train} train scenarios")
 
         if epoch == 1 or epoch % 10 == 0 or epoch == epochs:
             mean_loss = running / max(n_train, 1)
-            inv = 1.0 / max(n_steps, 1)
+            inv = 1.0 / max(n_train, 1)
             if val_cache is not None:
                 val_stats = split_pbl_report(model, val_cache)
                 pbl_note = (
@@ -205,7 +211,13 @@ def main() -> None:
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--out", type=Path, default=Path("results/piggn_grit_v10_case57_pfdelta"))
     p.add_argument("--data-fraction", type=float, default=None)
-    p.add_argument("--batch-size", type=int, default=None, help="Gradient-accumulation batch size")
+    p.add_argument("--batch-size", type=int, default=None, help="Effective optimizer batch size")
+    p.add_argument(
+        "--micro-batch",
+        type=int,
+        default=None,
+        help="Forward size for dense GRIT (default 16; accumulate to --batch-size)",
+    )
     p.add_argument("--seeds", type=str, default="", help="Comma-separated seeds (default 0,1,2)")
     p.add_argument("--rpe-norm", action="store_true", help="Normalize RPE from train topologies only")
     args = p.parse_args()
@@ -218,6 +230,8 @@ def main() -> None:
         os.environ["PIGGN_EPOCHS"] = str(args.epochs)
     if args.batch_size is not None:
         os.environ["PIGGN_BATCH_SIZE"] = str(args.batch_size)
+    if args.micro_batch is not None:
+        os.environ["PIGGN_MICRO_BATCH"] = str(args.micro_batch)
 
     fraction = parse_data_fraction()
     epochs = args.epochs if args.epochs is not None else parse_epochs()
@@ -232,18 +246,31 @@ def main() -> None:
     scales = {"P": 1.0, "Q": 1.0, "V": 0.01, "theta": 0.1}
 
     print(
-        "Experiment: PFΔ Task 1.1 — IEEE 57, feasible-only evaluation "
-        f"(DATA_FRACTION={fraction}). Train⊥valid; test N/N-1/N-2 untouched.",
+        "Experiment: PFDelta Task 1.1 - IEEE 57, feasible-only evaluation "
+        f"(DATA_FRACTION={fraction}). Train disjoint from valid; test N/N-1/N-2 untouched.",
         flush=True,
     )
+    micro_batch = (
+        args.micro_batch
+        if args.micro_batch is not None
+        else int(os.environ.get("PIGGN_MICRO_BATCH", "16"))
+    )
+    micro_batch = max(1, min(micro_batch, batch_size))
     print(
         f"device={device}  epochs={epochs}  seeds={seeds}  "
-        f"batch_size={batch_size}  lambda_physics={args.lambda_physics}",
+        f"batch_size={batch_size}  micro_batch={micro_batch}  "
+        f"lambda_physics={args.lambda_physics}",
         flush=True,
     )
+    if batch_size > 64 and micro_batch == batch_size:
+        print(
+            "[piggn] warning: large batch with dense GRIT may OOM; "
+            "prefer MICRO_BATCH=8..32 with BATCH_SIZE for accumulation.",
+            flush=True,
+        )
 
     data_root = resolve_data_root()
-    print(f"PFΔ data: {data_root}", flush=True)
+    print(f"PFDelta data: {data_root}", flush=True)
 
     train_split = load_train_split(data_root, fraction)
     val_split = load_valid_split(data_root, fraction)
@@ -277,6 +304,7 @@ def main() -> None:
             lr=args.lr,
             lambda_physics=args.lambda_physics,
             batch_size=batch_size,
+            micro_batch=micro_batch,
             out_dir=args.out,
             scales=scales,
             rpe_norm=rpe_norm,
@@ -284,11 +312,12 @@ def main() -> None:
         all_test_reports[str(seed)] = evaluate_test_categories(model, data_root, device, rpe_norm)
 
     meta = {
-        "experiment": "PFΔ Task 1.1 IEEE 57 feasible-only",
+        "experiment": "PFDelta Task 1.1 IEEE 57 feasible-only",
         "data_fraction": fraction,
         "epochs": epochs,
         "seeds": list(seeds),
         "batch_size": batch_size,
+        "micro_batch": micro_batch,
         "n_train": int(train_split.count),
         "n_valid": int(val_split.count),
         "train_valid_disjoint": True,
@@ -311,4 +340,10 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        import traceback
+
+        traceback.print_exc()
+        raise SystemExit(1) from None
