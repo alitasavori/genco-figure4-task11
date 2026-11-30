@@ -31,8 +31,8 @@ For each scenario topology `Network`: local series edges, shunt row-sums, `Y`, s
 
 ## Training / model capacity
 
-- Single-graph forwards with gradient-accumulation `BATCH_SIZE` (no multi-topology dense batch yet).
-- Dense `N×N` GRIT — practical for IEEE 57, not for 8,500-bus without sparsification.
+- Same-topology micro-batches with gradient accumulation to `BATCH_SIZE`.
+- Dense island-masked `N×N` GRIT (type-pair **blocked** matmuls, TPGT-style) — fine for IEEE 57; not for multi-kilo-bus without sparsification.
 - Multi-island systems need per-island slack/init; current mask only blocks cross-island attention.
 
 ## RPE

@@ -107,7 +107,11 @@ def train_one_seed(
     batch_size = max(1, int(batch_size))
     micro_batch = max(1, min(int(micro_batch), batch_size))
 
+    import time as _time
+
+    t_seed = _time.perf_counter()
     for epoch in range(1, epochs + 1):
+        t_ep = _time.perf_counter()
         np.random.shuffle(order)
         running = 0.0
         sum_pq = sum_pv = sum_sl = sum_phys = 0.0
@@ -145,24 +149,33 @@ def train_one_seed(
         if n_seen != n_train:
             raise RuntimeError(f"epoch covered {n_seen} != {n_train} train scenarios")
 
+        ep_s = _time.perf_counter() - t_ep
         if epoch == 1 or epoch % 10 == 0 or epoch == epochs:
             mean_loss = running / max(n_train, 1)
             inv = 1.0 / max(n_train, 1)
             if val_cache is not None:
+                t_val = _time.perf_counter()
                 val_stats = split_pbl_report(model, val_cache)
+                val_s = _time.perf_counter() - t_val
                 pbl_note = (
                     f"val_PBL mean={val_stats['pbl_mean']:.6g} "
-                    f"max={val_stats['pbl_max']:.6g} p95={val_stats['pbl_p95']:.6g}"
+                    f"max={val_stats['pbl_max']:.6g} p95={val_stats['pbl_p95']:.6g} "
+                    f"(val {val_s:.1f}s)"
                 )
             else:
                 pbl_note = "val_PBL=n/a"
+            # Remaining train time ≈ ep_s × leftover epochs (val cost folded into those epochs).
+            remain_min = ep_s * (epochs - epoch) / 60.0
             print(
-                f"seed {seed}  epoch {epoch:3d}/{epochs}  loss={mean_loss:.6g}  "
+                f"seed {seed}  epoch {epoch:3d}/{epochs}  {ep_s:.1f}s/ep  "
+                f"~{remain_min:.0f}m left this seed  loss={mean_loss:.6g}  "
                 f"L_PQ={sum_pq * inv:.4g} L_PV={sum_pv * inv:.4g} "
                 f"L_slack={sum_sl * inv:.4g} L_phys={sum_phys * inv:.4g}  "
                 f"{pbl_note}",
                 flush=True,
             )
+        elif epoch <= 3:
+            print(f"seed {seed}  epoch {epoch:3d}/{epochs}  {ep_s:.1f}s/ep", flush=True)
 
     ckpt = out_dir / f"seed_{seed}_last.pt"
     torch.save(
@@ -216,7 +229,7 @@ def main() -> None:
         "--micro-batch",
         type=int,
         default=None,
-        help="Forward size for dense GRIT (default 16; accumulate to --batch-size)",
+        help="Forward size for dense GRIT (default 64; accumulate to --batch-size)",
     )
     p.add_argument("--seeds", type=str, default="", help="Comma-separated seeds (default 0,1,2)")
     p.add_argument("--rpe-norm", action="store_true", help="Normalize RPE from train topologies only")
@@ -253,7 +266,7 @@ def main() -> None:
     micro_batch = (
         args.micro_batch
         if args.micro_batch is not None
-        else int(os.environ.get("PIGGN_MICRO_BATCH", "16"))
+        else int(os.environ.get("PIGGN_MICRO_BATCH", "64"))
     )
     micro_batch = max(1, min(micro_batch, batch_size))
     print(

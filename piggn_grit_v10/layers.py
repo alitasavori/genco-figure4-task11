@@ -1,6 +1,10 @@
 """MPNN and type-pair GRIT composite blocks (Version 1.0).
 
 Supports single-graph ``(N, d)`` and same-topology batched ``(B, N, d)`` tensors.
+
+Type-pair GRIT uses TPGT-style **blocked** matmuls (one block per bus-type pair)
+instead of materializing ``W[type_i,type_j]`` as a dense ``N×N`` weight tensor.
+Math is unchanged: dense island-masked softmax over all senders.
 """
 
 from __future__ import annotations
@@ -54,9 +58,9 @@ class OneHopMpnn(nn.Module):
         index = recv.view(1, -1, 1).expand(batch, -1, h.shape[-1])
         agg.scatter_add_(1, index, m)
         g = self.upd(torch.cat([h, agg], dim=-1))
-        g = g.clone()
-        g[:, ground] = h[:, ground]
-        return g.squeeze(0) if squeeze else g
+        # Ground is always last; keep its embedding from the previous residual stream.
+        out = torch.cat([g[:, :ground], h[:, ground:]], dim=1)
+        return out.squeeze(0) if squeeze else out
 
 
 class TypePairGrit(nn.Module):
@@ -83,13 +87,6 @@ class TypePairGrit(nn.Module):
         nn.init.xavier_uniform_(self.w_a)
         nn.init.xavier_uniform_(self.w_o.weight)
 
-    @staticmethod
-    def _pair_index(types: torch.Tensor) -> torch.Tensor:
-        n = types.numel()
-        t_i = types.view(n, 1).expand(n, n)
-        t_j = types.view(1, n).expand(n, n)
-        return t_i * 3 + t_j
-
     def forward(
         self,
         g: torch.Tensor,
@@ -104,35 +101,60 @@ class TypePairGrit(nn.Module):
             g = g.unsqueeze(0)
             p_dyn = p_dyn.unsqueeze(0)
         batch, n, _ = g.shape
-        pair_ij = self._pair_index(types)
         if r_fixed.dim() == 3:
             r = r_fixed.unsqueeze(0).expand(batch, -1, -1, -1)
         else:
             r = r_fixed
         eta = torch.cat([p_dyn, r], dim=-1)
 
-        wq, wk, wv = self.w_q[pair_ij], self.w_k[pair_ij], self.w_v[pair_ij]
-        q = torch.einsum("bid,ijhad->bijha", g, wq)
-        k = torch.einsum("bjd,ijhad->bijha", g, wk)
-        v = torch.einsum("bjd,ijhad->bijha", g, wv)
-        ew = torch.einsum("bije,hae->bijha", eta, self.w_ew)
-        eb = torch.einsum("bije,hae->bijha", eta, self.w_eb)
+        type_idx = [(types == t).nonzero(as_tuple=True)[0] for t in range(3)]
+        logits = g.new_full((batch, n, self.heads, n), -1e9)
+        o_heads = g.new_zeros((batch, n, self.heads, self.d_h))
+        delta_p = p_dyn.new_zeros((batch, n, n, self.d_p))
+        # Softmax needs all type-pair logits first; cache (c, v) for the value pass.
+        block_cache: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
 
-        u = (q + k) * ew
-        c = F.relu(signed_sqrt(u) + eb)
+        for tr in range(3):
+            ri = type_idx[tr]
+            if ri.numel() == 0:
+                continue
+            for ts in range(3):
+                sj = type_idx[ts]
+                if sj.numel() == 0:
+                    continue
+                pair = tr * 3 + ts
+                wq, wk, wv = self.w_q[pair], self.w_k[pair], self.w_v[pair]
+                # q depends only on receiver; k/v only on sender (shared W within the type-pair).
+                q_i = torch.einsum("bnd,had->bnha", g[:, ri], wq)
+                k_j = torch.einsum("bmd,had->bmha", g[:, sj], wk)
+                v_j = torch.einsum("bmd,had->bmha", g[:, sj], wv)
+                eta_b = eta[:, ri][:, :, sj]
+                ew = torch.einsum("bije,hae->bijha", eta_b, self.w_ew)
+                eb = torch.einsum("bije,hae->bijha", eta_b, self.w_eb)
+                u = (q_i[:, :, None, :, :] + k_j[:, None, :, :, :]) * ew
+                c = F.relu(signed_sqrt(u) + eb)
+                # (B, Nr, Ns, H) → (B, Nr, H, Ns) into the dense logit tensor
+                block_logits = torch.einsum("bijha,hd->bijh", c, self.w_a.squeeze(1)).permute(0, 1, 3, 2)
+                row = logits[:, ri]
+                row[:, :, :, sj] = block_logits
+                logits[:, ri] = row
+                block_cache.append((ri, sj, c, v_j))
 
-        logits = torch.einsum("bijha,hd->bijh", c, self.w_a.squeeze(1))
-        logits = logits.permute(0, 1, 3, 2)
         logits = logits.masked_fill(~island_mask.view(1, n, 1, n), -1e9)
         alpha = torch.softmax(logits, dim=-1)
         alpha = torch.nan_to_num(alpha, nan=0.0)
 
-        ev_term = torch.einsum("bijha,had->bijhd", c, self.w_ev)
-        message = v + ev_term
-        o_heads = torch.einsum("bihj,bijhd->bihd", alpha, message)
-        o = self.w_o(o_heads.reshape(batch, n, self.heads * self.d_h))
+        for ri, sj, c, v_j in block_cache:
+            alpha_b = alpha[:, ri][:, :, :, sj]  # B, Nr, H, Ns
+            ev_term = torch.einsum("bijha,had->bijhd", c, self.w_ev)
+            message = v_j[:, None, :, :, :] + ev_term
+            o_heads[:, ri] = o_heads[:, ri] + torch.einsum("bihj,bijhd->bihd", alpha_b, message)
+            d_block = self.w_eo(c.reshape(batch, int(ri.numel()), int(sj.numel()), self.heads * self.d_h))
+            row = delta_p[:, ri]
+            row[:, :, sj] = d_block
+            delta_p[:, ri] = row
 
-        delta_p = self.w_eo(c.reshape(batch, n, n, self.heads * self.d_h))
+        o = self.w_o(o_heads.reshape(batch, n, self.heads * self.d_h))
         p_next = self.pair_norm(p_dyn + delta_p)
         if squeeze:
             return o.squeeze(0), p_next.squeeze(0)
