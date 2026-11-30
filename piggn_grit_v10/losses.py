@@ -2,14 +2,77 @@
 
 from __future__ import annotations
 
+import numpy as np
 import torch
 
 from piggn_grit_v10.graph import TYPE_PQ, TYPE_PV, TYPE_SLACK
+
+# Spec §13 starting guess when train stats are unavailable.
+DEFAULT_SUPERVISED_SCALES = {"P": 1.0, "Q": 1.0, "V": 0.01, "theta": 0.1}
 
 
 def angle_wrap_error(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     d = pred - target
     return torch.atan2(torch.sin(d), torch.cos(d))
+
+
+def fit_supervised_scales(
+    targets: torch.Tensor | np.ndarray,
+    types: torch.Tensor | np.ndarray,
+    *,
+    min_scale: float = 1e-3,
+    fallback: dict[str, float] | None = None,
+) -> dict[str, float]:
+    """Spec §12: ``s_P,s_Q,s_V,s_theta`` from training-data std of unknown slots.
+
+    ``targets`` is ``(N, 4)`` or ``(M, N, 4)`` solved states; ``types`` is ``(N,)``.
+    Falls back per-key when a category is missing or std is degenerate.
+    """
+    fb = dict(fallback or DEFAULT_SUPERVISED_SCALES)
+    if isinstance(targets, np.ndarray):
+        tgt = torch.as_tensor(targets, dtype=torch.float64)
+    else:
+        tgt = targets.detach().float().cpu()
+    if isinstance(types, np.ndarray):
+        typ = torch.as_tensor(types, dtype=torch.long)
+    else:
+        typ = types.detach().long().cpu()
+    if tgt.dim() == 2:
+        tgt = tgt.unsqueeze(0)
+    # (M, N, 4) → pool over scenarios and buses of each type.
+    pq, pv, slack = typ == TYPE_PQ, typ == TYPE_PV, typ == TYPE_SLACK
+
+    def _std(vals: torch.Tensor) -> float:
+        if vals.numel() < 2:
+            return float("nan")
+        return float(vals.std(unbiased=False).clamp_min(0.0))
+
+    s_v = _std(tgt[:, pq, 2].reshape(-1)) if pq.any() else float("nan")
+    s_th_parts = []
+    if pq.any():
+        s_th_parts.append(tgt[:, pq, 3].reshape(-1))
+    if pv.any():
+        s_th_parts.append(tgt[:, pv, 3].reshape(-1))
+    s_th = _std(torch.cat(s_th_parts)) if s_th_parts else float("nan")
+    s_q_parts = []
+    if pv.any():
+        s_q_parts.append(tgt[:, pv, 1].reshape(-1))
+    if slack.any():
+        s_q_parts.append(tgt[:, slack, 1].reshape(-1))
+    s_q = _std(torch.cat(s_q_parts)) if s_q_parts else float("nan")
+    s_p = _std(tgt[:, slack, 0].reshape(-1)) if slack.any() else float("nan")
+
+    def _pick(raw: float, key: str) -> float:
+        if not (raw == raw) or raw < min_scale:
+            return float(fb[key])
+        return float(max(raw, min_scale))
+
+    return {
+        "P": _pick(s_p, "P"),
+        "Q": _pick(s_q, "Q"),
+        "V": _pick(s_v, "V"),
+        "theta": _pick(s_th, "theta"),
+    }
 
 
 def supervised_loss_components(
@@ -22,7 +85,7 @@ def supervised_loss_components(
 
     Accepts ``(N, 4)`` or same-topology batched ``(B, N, 4)``.
     """
-    scales = scales or {"P": 1.0, "Q": 1.0, "V": 1.0, "theta": 1.0}
+    scales = scales or dict(DEFAULT_SUPERVISED_SCALES)
     s_p, s_q, s_v, s_th = scales["P"], scales["Q"], scales["V"], scales["theta"]
     zero = x_hat.new_tensor(0.0)
     parts: dict[str, torch.Tensor] = {}

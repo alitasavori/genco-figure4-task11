@@ -12,6 +12,8 @@ import numpy as np
 import torch
 
 from piggn_grit_v10.losses import (
+    DEFAULT_SUPERVISED_SCALES,
+    fit_supervised_scales,
     power_physics_loss,
     power_physics_pbl,
     supervised_loss_components,
@@ -505,10 +507,48 @@ def train_one_seed(
         f"figure4_task1.1_piggn*.png (same cadence as TPGT)",
         flush=True,
     )
+    # Model selection: lowest validation PBL (never test). Track best.pt separately from last.pt.
+    best_val = float("inf")
+    best_epoch = -1
+    for row in pbl_history:
+        v = row.get("val_pbl")
+        if v is None or not (float(v) == float(v)):
+            continue
+        if float(v) < best_val:
+            best_val = float(v)
+            best_epoch = int(row.get("epoch", -1))
+    best_path = seed_dir / "best.pt"
+    if best_path.is_file() and best_val < float("inf"):
+        print(
+            f"[piggn] prior best val_pbl={best_val:.6g} @ epoch {best_epoch} ({best_path.name})",
+            flush=True,
+        )
+    elif lambda_physics < 3.0:
+        # Not a code path change — loud ops note from Colab grad diagnostics.
+        print(
+            f"[piggn] NOTE: lambda_physics={lambda_physics:g}. Colab grads gave "
+            f"||g_phys||/||g_sup||~0.067 (equal-norm heuristic => lambda~15; "
+            f"FO physics decrease => lambda>~2.84). lambda=1 often leaves pred PBL "
+            f"near x0 (~0.7) while TPGT case57 N is ~0.01 — sweep lambda if PBL floors.",
+            flush=True,
+        )
 
     import time as _time
 
     if start_epoch > epochs:
+        # Prefer validation-best weights for the exported seed_*_last.pt when available.
+        if best_path.is_file():
+            try:
+                payload = torch.load(best_path, map_location=device, weights_only=False)
+            except TypeError:
+                payload = torch.load(best_path, map_location=device)
+            if isinstance(payload, dict) and "model" in payload:
+                model.load_state_dict(payload["model"])
+                print(
+                    f"[piggn] already finished — loaded validation-best "
+                    f"(epoch {payload.get('epoch')}, val_pbl={payload.get('val_pbl_mean')})",
+                    flush=True,
+                )
         _save_checkpoint(
             path=out_dir / f"seed_{seed}_last.pt",
             model=model,
@@ -518,6 +558,7 @@ def train_one_seed(
             epochs=epochs,
             rpe_norm=rpe_norm,
             optimizer=opt,
+            val_pbl=best_val if best_val < float("inf") else None,
         )
         return model, last_test
 
@@ -663,6 +704,24 @@ def train_one_seed(
             (seed_dir / "pbl_history.json").write_text(
                 json.dumps(pbl_history, indent=2), encoding="utf-8"
             )
+            if val_mean is not None and float(val_mean) < best_val:
+                best_val = float(val_mean)
+                best_epoch = int(epoch)
+                _save_checkpoint(
+                    path=best_path,
+                    model=model,
+                    cfg=cfg,
+                    seed=seed,
+                    epoch=epoch,
+                    epochs=epochs,
+                    rpe_norm=rpe_norm,
+                    val_pbl=best_val,
+                    optimizer=opt,
+                )
+                print(
+                    f"[piggn] new best val_pbl={best_val:.6g} @ epoch {best_epoch} → {best_path.name}",
+                    flush=True,
+                )
             try:
                 from piggn_grit_v10.plotting import write_val_pbl_curve
 
@@ -695,15 +754,36 @@ def train_one_seed(
                 flush=True,
             )
 
+    # Export validation-best weights (not merely last epoch) for downstream eval / resume.
+    if best_path.is_file():
+        try:
+            payload = torch.load(best_path, map_location=device, weights_only=False)
+        except TypeError:
+            payload = torch.load(best_path, map_location=device)
+        if isinstance(payload, dict) and "model" in payload:
+            model.load_state_dict(payload["model"])
+            print(
+                f"[piggn] seed {seed} finished — using validation-best "
+                f"epoch={payload.get('epoch')} val_pbl={payload.get('val_pbl_mean')} "
+                f"(last train epoch was {epochs})",
+                flush=True,
+            )
+    elif best_val < float("inf"):
+        print(
+            f"[piggn] seed {seed} finished — best val_pbl={best_val:.6g} @ epoch {best_epoch} "
+            f"(no best.pt file; exporting last weights)",
+            flush=True,
+        )
     _save_checkpoint(
         path=out_dir / f"seed_{seed}_last.pt",
         model=model,
         cfg=cfg,
         seed=seed,
-        epoch=epochs,
+        epoch=int(best_epoch) if best_epoch > 0 else epochs,
         epochs=epochs,
         rpe_norm=rpe_norm,
         optimizer=opt,
+        val_pbl=best_val if best_val < float("inf") else None,
     )
     return model, last_test
 
@@ -915,7 +995,7 @@ def main() -> None:
     device = torch.device(args.device)
     out_dir = Path(args.out) if args.out is not None else default_out_dir(fraction)
     out_dir.mkdir(parents=True, exist_ok=True)
-    scales = {"P": 1.0, "Q": 1.0, "V": 0.01, "theta": 0.1}
+    scales = dict(DEFAULT_SUPERVISED_SCALES)
     allow_resume = not (
         args.no_resume or os.environ.get("PIGGN_NO_RESUME", "").strip() in ("1", "true", "True")
     )
@@ -997,6 +1077,31 @@ def main() -> None:
 
     train_cache = GraphTopologyCache(train_split, device, rpe_norm=rpe_norm)
     val_cache = GraphTopologyCache(val_split, device, rpe_norm=rpe_norm)
+
+    # Spec §12: supervised scales from train unknown-slot std (not hardcoded guesses).
+    assert train_cache._target is not None
+    types0 = train_cache.static_at(int(train_split.network_index[0].item())).types
+    scales = fit_supervised_scales(train_cache._target, types0)
+    (out_dir / "supervised_scales.json").write_text(
+        json.dumps({"scales": scales, "source": "train_target_unknown_std"}, indent=2),
+        encoding="utf-8",
+    )
+    print(
+        f"[piggn] supervised scales (train std of unknowns): "
+        f"P={scales['P']:.4g} Q={scales['Q']:.4g} V={scales['V']:.4g} theta={scales['theta']:.4g} "
+        f"(defaults were P/Q/V/th={DEFAULT_SUPERVISED_SCALES['P']}/"
+        f"{DEFAULT_SUPERVISED_SCALES['Q']}/{DEFAULT_SUPERVISED_SCALES['V']}/"
+        f"{DEFAULT_SUPERVISED_SCALES['theta']})",
+        flush=True,
+    )
+    if float(args.lambda_physics) <= 1.0 + 1e-12:
+        print(
+            "[piggn] WARNING: lambda_physics=1 with V/theta-heavy L_sup often yields "
+            "||g_phys|| << ||g_sup|| and pred PBL stuck near x0 (~0.7) — far above TPGT "
+            "case57 N (~0.01). Prefer validating a lambda sweep (e.g. 1,3,10,15,30) "
+            "with model selection on valid PBL.",
+            flush=True,
+        )
 
     print(
         "\n=== loading test splits once (full N/N-1/N-2/C2I; reused every checkpoint) ===",

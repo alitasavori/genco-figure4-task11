@@ -36,6 +36,7 @@ from piggn_grit_v10.diag_physics_grads import (
 )
 from piggn_grit_v10.graph import TYPE_PQ, TYPE_PV, TYPE_SLACK
 from piggn_grit_v10.losses import (
+    DEFAULT_SUPERVISED_SCALES,
     angle_wrap_error,
     power_physics_loss,
     power_physics_pbl,
@@ -61,7 +62,7 @@ from piggn_grit_v10.train_pfdelta_task11 import (
 )
 
 
-SCALES = {"P": 1.0, "Q": 1.0, "V": 0.01, "theta": 0.1}
+SCALES = dict(DEFAULT_SUPERVISED_SCALES)
 TYPE_NAMES = {TYPE_PQ: "PQ", TYPE_PV: "PV", TYPE_SLACK: "Slack"}
 
 

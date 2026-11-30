@@ -44,6 +44,19 @@ class PiGnnGritV10(nn.Module):
         self.dec_pq = MlpGelu(d, 2, hidden=d, layers=3)
         self.dec_pv = MlpGelu(d, 2, hidden=d, layers=3)
         self.dec_slack = MlpGelu(d, 2, hidden=d, layers=3)
+        # Spec §10: decoders predict *corrections* to x0. Zero the final Linear so
+        # at init pred == x0 (PBL ~ x0 PBL), not random V*exp(δ)/Δθ that start
+        # ~2x worse than the physically motivated init (Colab: ep1 val_pbl~1.0 > x0~0.7).
+        self._zero_init_decoder_heads()
+
+    def _zero_init_decoder_heads(self) -> None:
+        """Near-zero final Linear: pred≈x0 at init, but tiny weights keep ∂L/∂h alive."""
+        for dec in (self.dec_pq, self.dec_pv, self.dec_slack):
+            last = dec.net[-1]
+            if isinstance(last, nn.Linear):
+                nn.init.normal_(last.weight, mean=0.0, std=1e-4)
+                if last.bias is not None:
+                    nn.init.zeros_(last.bias)
 
     def encode_nodes(self, x0: torch.Tensor, types: torch.Tensor) -> torch.Tensor:
         """``x0`` is ``(N, 4)`` or ``(B, N, 4)``."""

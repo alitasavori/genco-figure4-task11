@@ -34,6 +34,10 @@ For each scenario topology `Network`: local series edges, shunt row-sums, `Y`, s
 - Same-topology micro-batches with gradient accumulation to `BATCH_SIZE`.
 - Dense island-masked `N×N` GRIT (type-pair **blocked** matmuls, TPGT-style) — fine for IEEE 57; not for multi-kilo-bus without sparsification.
 - Multi-island systems need per-island slack/init; current mask only blocks cross-island attention.
+- Supervised scales `s_P,s_Q,s_V,s_θ` are fit from **train** unknown-slot std (spec §12); written to `supervised_scales.json`.
+- Checkpoint selection: `seed_*/best.pt` tracks lowest **validation** PBL; end-of-run export reloads best (not merely last epoch).
+- With `lambda_physics=1`, Colab runs often show `||g_phys||/||g_sup||≪1` and pred PBL near/above x0 (~0.7–1.0) vs TPGT case57 N (~0.01). That is a **loss-balancing / learning** issue (not a broken Ybus/GT path — GT PBL is ~1e-6). Sweep λ (e.g. 3–30) before concluding the architecture fails.
+- Decoder final Linear layers are **zero-initialized** so untrained `pred == x0`. Xavier on those heads previously started PBL ~2× worse than x0; combined with V-scale-heavy `L_sup` and λ=1 this pushed training into worse-than-x0 physics while labels improved.
 
 ## RPE
 

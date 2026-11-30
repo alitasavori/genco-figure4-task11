@@ -104,7 +104,7 @@ def write_piggn_bar_plots(
         _plot_multi_model_bars(
             categories=cats,
             series=series,
-            title="Task 1.1 — published (118) + TPGT/PI-GNN (case57)",
+            title="Task 1.1 — published IEEE118 + TPGT/PI-GNN case57 (not same grid)",
             output=vs_path,
         )
     )

@@ -46,6 +46,8 @@ def test_forward_shape(case57_graph):
     out = model(case57_graph)
     assert out.shape == (57, 4)
     assert torch.isfinite(out).all()
+    # Near-zero decoder heads => near-identity corrections at construction.
+    assert torch.allclose(out, case57_graph.x0, atol=5e-3)
 
 
 def test_forward_batch_matches_single(case57_graph):
