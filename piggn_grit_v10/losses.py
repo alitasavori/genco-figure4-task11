@@ -130,7 +130,14 @@ def supervised_loss(
 
 
 def power_residuals(x_hat: torch.Tensor, ybus: torch.Tensor) -> torch.Tensor:
-    """Per-bus ``[ΔP, ΔQ]`` (same complex power balance as PBL). Shape ``(N, 2)`` or ``(B, N, 2)``."""
+    """Per-bus ``[ΔP, ΔQ]`` (same complex power balance as PBL). Shape ``(N, 2)`` or ``(B, N, 2)``.
+
+    Complex voltage uses both magnitude and angle: ``V = |V|∠θ`` via ``torch.polar``.
+    Batched injects must be ``I = Y V`` (einsum ``nm,bm->bn``). The previous
+    ``nm,bn->bn`` string reuses ``n`` in the output, which is *not* a matmul — it
+    computes ``I[b,n] = V[b,n] * sum_m Y[n,m]`` and made batched ``L_phys`` disagree
+    with PBL / the single-graph ``Y @ V`` path (D13 GT ``L_phys`` ≫ 0 while PBL → 0).
+    """
     y = ybus.to(torch.complex64)
     if x_hat.dim() == 2:
         v = torch.polar(x_hat[:, 2], x_hat[:, 3]).to(torch.complex64)
@@ -140,7 +147,8 @@ def power_residuals(x_hat: torch.Tensor, ybus: torch.Tensor) -> torch.Tensor:
         r = s_hat - s_calc
         return torch.stack((r.real, r.imag), dim=-1)
     v = torch.polar(x_hat[..., 2], x_hat[..., 3]).to(torch.complex64)
-    i_calc = torch.einsum("nm,bn->bn", y, v)
+    # I[b,n] = sum_m Y[n,m] V[b,m]  — same contraction as metrics.nodal_power_residual.
+    i_calc = torch.einsum("nm,bm->bn", y, v)
     s_calc = v * i_calc.conj()
     s_hat = torch.complex(x_hat[..., 0], x_hat[..., 1])
     r = s_hat - s_calc
