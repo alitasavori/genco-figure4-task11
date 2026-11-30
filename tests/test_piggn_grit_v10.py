@@ -17,6 +17,7 @@ from piggn_grit_v10 import (  # noqa: E402
     check_moore_penrose,
     compute_spectral_rpe,
     graph_from_matpower_case,
+    pbl_stats,
     power_physics_loss,
     supervised_loss,
     supervised_loss_components,
@@ -54,6 +55,11 @@ def test_rpe_moore_penrose(case57_graph):
 def test_physics_loss_at_solution(case57_graph):
     l = power_physics_loss(case57_graph.target, case57_graph.ybus)
     assert l.item() < 1e-4
+
+
+def test_pbl_at_solution(case57_graph):
+    stats = pbl_stats(case57_graph.target, case57_graph.ybus)
+    assert stats["pbl_mean"] < 1e-3
 
 
 def test_ground_embedding_fixed(case57_graph):

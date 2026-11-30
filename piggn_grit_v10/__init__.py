@@ -6,6 +6,7 @@ from piggn_grit_v10.graph import (
     initialize_physical_state,
 )
 from piggn_grit_v10.losses import power_physics_loss, supervised_loss
+from piggn_grit_v10.metrics import format_pbl_report, nodal_power_residual, pbl_stats
 from piggn_grit_v10.model import PiGnnGritConfig, PiGnnGritV10
 from piggn_grit_v10.losses import supervised_loss_components
 from piggn_grit_v10.rpe import RpeNormStats, check_moore_penrose, compute_spectral_rpe, fit_rpe_norm_stats
@@ -21,6 +22,9 @@ __all__ = [
     "supervised_loss_components",
     "graph_from_matpower_case",
     "initialize_physical_state",
+    "format_pbl_report",
+    "nodal_power_residual",
+    "pbl_stats",
     "power_physics_loss",
     "supervised_loss",
 ]

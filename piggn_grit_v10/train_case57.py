@@ -20,6 +20,8 @@ from piggn_grit_v10 import (
     supervised_loss,
     supervised_loss_components,
     fit_rpe_norm_stats,
+    format_pbl_report,
+    pbl_stats,
 )
 
 
@@ -111,12 +113,23 @@ def main() -> None:
             opt.step()
             epoch_loss += float(loss)
         if epoch == 1 or epoch % 10 == 0 or epoch == args.epochs:
+            _, g_eval = graphs[0]
+            with torch.no_grad():
+                pbl = pbl_stats(model(g_eval), g_eval.ybus)
             print(
                 f"epoch {epoch}/{args.epochs}  total={epoch_loss / len(graphs):.6g}  "
                 f"L_PQ={float(parts['PQ']):.4g} L_PV={float(parts['PV']):.4g} "
-                f"L_slack={float(parts['Slack']):.4g} L_phys={float(l_phys):.4g}",
+                f"L_slack={float(parts['Slack']):.4g} L_phys={float(l_phys):.4g}  "
+                f"PBL_mean={pbl['pbl_mean']:.6g}",
                 flush=True,
             )
+
+    name0, g0 = graphs[0]
+    with torch.no_grad():
+        pbl_ref = pbl_stats(g0.target, g0.ybus)
+        pbl_hat = pbl_stats(model(g0), g0.ybus)
+    print(format_pbl_report(pbl_ref, prefix=f"reference ({name0})"), flush=True)
+    print(format_pbl_report(pbl_hat, prefix=f"model ({name0})"), flush=True)
 
     ckpt = args.out / "last.pt"
     torch.save({"model": model.state_dict(), "config": cfg}, ckpt)
