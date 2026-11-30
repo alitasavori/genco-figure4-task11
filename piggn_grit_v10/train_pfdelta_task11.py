@@ -11,13 +11,9 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from piggn_grit_v10 import (
-    PiGnnGritConfig,
-    PiGnnGritV10,
-    format_pbl_report,
-    power_physics_loss,
-    supervised_loss_components,
-)
+from piggn_grit_v10.losses import power_physics_loss, supervised_loss_components
+from piggn_grit_v10.metrics import format_pbl_report
+from piggn_grit_v10.model import PiGnnGritConfig, PiGnnGritV10
 from piggn_grit_v10.rpe import RpeNormStats
 from piggn_grit_v10.task11_data import (
     DEFAULT_LR,
