@@ -353,13 +353,16 @@ def train_one_seed(
             (seed_dir / "pbl_history.json").write_text(
                 json.dumps(pbl_history, indent=2), encoding="utf-8"
             )
-            from piggn_grit_v10.plotting import write_val_pbl_curve
+            try:
+                from piggn_grit_v10.plotting import write_val_pbl_curve
 
-            write_val_pbl_curve(
-                pbl_history,
-                fig_dir / f"seed_{seed}_val_pbl_curve.svg",
-                seed=seed,
-            )
+                write_val_pbl_curve(
+                    pbl_history,
+                    fig_dir / f"seed_{seed}_val_pbl_curve.svg",
+                    seed=seed,
+                )
+            except Exception as exc:  # noqa: BLE001 — plots must not abort training
+                print(f"[piggn] val PBL curve skipped: {exc}", flush=True)
             if test_caches:
                 last_test = publish_checkpoint(
                     model=model,

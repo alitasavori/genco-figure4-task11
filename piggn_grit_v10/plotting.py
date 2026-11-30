@@ -157,6 +157,57 @@ def _plot_two_model_bars(
     return [output, png]
 
 
+def write_val_pbl_curve(
+    history: list[dict[str, float]],
+    output: Path,
+    *,
+    seed: int,
+) -> list[Path]:
+    """Line plot of train/val PBL vs epoch (written every checkpoint)."""
+    if not history:
+        return []
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from plot_style import FONT_LABEL, apply_plot_style, font_properties, style_axis
+
+    epochs = [row["epoch"] for row in history]
+    apply_plot_style()
+    figure, axis = plt.subplots(figsize=(8, 5))
+    if any("train_pbl" in row for row in history):
+        axis.plot(
+            epochs,
+            [row.get("train_pbl", float("nan")) for row in history],
+            marker="o",
+            label="train_PBL (mean L2)",
+            color="#5B8FA8",
+        )
+    axis.plot(
+        epochs,
+        [row.get("val_pbl", float("nan")) for row in history],
+        marker="o",
+        label="val_PBL (mean L2)",
+        color=TPGT_COLOR,
+    )
+    axis.set_xlabel("Epoch")
+    axis.set_ylabel("Power Balance Loss (Mean) [p.u.]")
+    axis.set_title(f"PI-GNN–GRIT seed {seed} — PBL vs epoch", fontproperties=font_properties(FONT_LABEL))
+    axis.yaxis.grid(True, zorder=0)
+    axis.set_axisbelow(True)
+    axis.legend(frameon=False)
+    style_axis(axis)
+    figure.tight_layout()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    png = output.with_suffix(".png")
+    figure.savefig(output, format="svg", bbox_inches="tight")
+    figure.savefig(png, format="png", dpi=120, bbox_inches="tight")
+    plt.close(figure)
+    print(f"wrote {output.resolve()} and {png.resolve()}", flush=True)
+    _try_display([output, png])
+    return [output, png]
+
+
 def _try_display(paths: list[Path]) -> None:
     try:
         from IPython.display import Image, SVG, display
