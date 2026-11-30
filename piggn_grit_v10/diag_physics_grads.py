@@ -558,8 +558,9 @@ def variability_diagnostic(
     interpretation = (
         "gamma << 1 => predictions less variable than truth (collapse / average solution). "
         "corr near 0 => not tracking operating-point changes; corr near 1 => tracks well. "
-        "Training PBL stuck near x0 PBL with falling supervised loss often co-occurs with "
-        "low gamma and low corr on unknowns."
+        "Given Colab: pred!=x0 but pred_pbl~x0_pbl, physics_only overfit works, and "
+        "||g_phys||/||g_sup||<<1 with mild negative cosine -- low gamma+low corr on "
+        "valid_N implicates an OP-insensitive average solution (not broken physics grads)."
     )
     return {
         "skipped": False,
