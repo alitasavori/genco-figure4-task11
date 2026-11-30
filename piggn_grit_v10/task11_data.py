@@ -280,8 +280,13 @@ class GraphTopologyCache:
             tgt[i, :, 3] = va
             if i == 0 or (i + 1) % 1000 == 0 or i + 1 == n_sc:
                 print(f"[piggn]   init states {i + 1}/{n_sc}", flush=True)
-        self._x0 = torch.tensor(x0, dtype=self.dtype, device=self.device)
-        self._target = torch.tensor(tgt, dtype=self.dtype, device=self.device)
+        # Keep scenario tensors on CPU (pin if CUDA) so full-dataset train+val+test
+        # does not reserve multi‑GB of GPU just for x0/target staging.
+        self._x0 = torch.tensor(x0, dtype=self.dtype)
+        self._target = torch.tensor(tgt, dtype=self.dtype)
+        if self.device.type == "cuda":
+            self._x0 = self._x0.pin_memory()
+            self._target = self._target.pin_memory()
 
     def static_at(self, network_id: int) -> _StaticTopology:
         if network_id not in self._static:
@@ -332,15 +337,22 @@ class GraphTopologyCache:
             ground_index=ground,
         )
 
+    def _states_to_device(self, x0: torch.Tensor, target: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return (
+            x0.to(self.device, non_blocking=True),
+            target.to(self.device, non_blocking=True),
+        )
+
     def graph_at(self, index: int) -> PowerFlowGraph:
         nid = int(self.split.network_index[index].item())
         static = self.static_at(nid)
         assert self._x0 is not None and self._target is not None
+        x0, target = self._states_to_device(self._x0[index], self._target[index])
         return PowerFlowGraph(
             num_buses=static.num_buses,
             types=static.types,
-            x0=self._x0[index],
-            target=self._target[index],
+            x0=x0,
+            target=target,
             edge_index=static.edge_index,
             edge_attr=static.edge_attr,
             ybus=static.ybus,
@@ -357,7 +369,8 @@ class GraphTopologyCache:
             raise ValueError("batch_tensors requires a single topology")
         static = self.static_at(int(nids[0]))
         assert self._x0 is not None and self._target is not None
-        return static, self._x0[idx], self._target[idx]
+        x0, target = self._states_to_device(self._x0[idx], self._target[idx])
+        return static, x0, target
 
     def iter_same_topo_batches(
         self, order: np.ndarray, batch_size: int
@@ -374,7 +387,8 @@ class GraphTopologyCache:
             assert self._x0 is not None and self._target is not None
             for start in range(0, len(idxs), batch_size):
                 chunk = idxs[start : start + batch_size]
-                yield static, self._x0[chunk], self._target[chunk]
+                x0, target = self._states_to_device(self._x0[chunk], self._target[chunk])
+                yield static, x0, target
 
 
 def mean_pbl_on_split(

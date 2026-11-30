@@ -228,14 +228,17 @@ def write_val_pbl_curve(
 
 
 def _try_display(paths: list[Path]) -> None:
+    """Show each unique PNG once in notebooks (skip SVG to avoid double figures)."""
     try:
-        from IPython.display import Image, SVG, display
+        from IPython.display import Image, display
 
+        seen: set[str] = set()
         for path in paths:
-            if path.suffix.lower() == ".svg" and path.is_file():
-                display(SVG(filename=str(path)))
-            png = path.with_suffix(".png")
-            if png.is_file():
-                display(Image(filename=str(png)))
+            png = path if path.suffix.lower() == ".png" else path.with_suffix(".png")
+            key = str(png.resolve()) if png.is_file() else ""
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            display(Image(filename=str(png)))
     except Exception:
         pass

@@ -88,6 +88,18 @@ PROGRESS_EVERY_STEPS = 50
 PROGRESS_EVERY_SECONDS = 60.0
 
 
+def fraction_slug(fraction: float) -> str:
+    """Stable folder tag: 1.0 → f1, 0.1 → f0p1."""
+    if abs(float(fraction) - 1.0) < 1e-12:
+        return "f1"
+    text = f"{float(fraction):.6g}".replace(".", "p")
+    return f"f{text}"
+
+
+def default_out_dir(fraction: float) -> Path:
+    return Path(f"results/piggn_grit_v10_case57_pfdelta_{fraction_slug(fraction)}")
+
+
 def _save_checkpoint(
     *,
     path: Path,
@@ -117,6 +129,29 @@ def _save_checkpoint(
     print(f"wrote {path}", flush=True)
 
 
+def _load_pbl_history(seed_dir: Path) -> list[dict[str, float]]:
+    hist_path = seed_dir / "pbl_history.json"
+    if not hist_path.is_file():
+        return []
+    try:
+        raw = json.loads(hist_path.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            return [dict(x) for x in raw if isinstance(x, dict)]
+    except (OSError, json.JSONDecodeError, TypeError):
+        pass
+    return []
+
+
+def _append_pbl_history(history: list[dict[str, float]], row: dict[str, float]) -> None:
+    """Append or replace the entry for ``row['epoch']`` (safe if a checkpoint is re-run)."""
+    ep = float(row["epoch"])
+    for i, old in enumerate(history):
+        if float(old.get("epoch", -1)) == ep:
+            history[i] = row
+            return
+    history.append(row)
+
+
 def _try_resume(
     *,
     seed_dir: Path,
@@ -124,18 +159,18 @@ def _try_resume(
     opt: torch.optim.Optimizer,
     device: torch.device,
     epochs: int,
+    allow_resume: bool,
 ) -> tuple[int, list[dict[str, float]]]:
     """Load ``last.pt`` if present. Returns (start_epoch, pbl_history)."""
+    pbl_history = _load_pbl_history(seed_dir)
     last_path = seed_dir / "last.pt"
-    hist_path = seed_dir / "pbl_history.json"
-    pbl_history: list[dict[str, float]] = []
-    if hist_path.is_file():
-        try:
-            raw = json.loads(hist_path.read_text(encoding="utf-8"))
-            if isinstance(raw, list):
-                pbl_history = [dict(x) for x in raw if isinstance(x, dict)]
-        except (OSError, json.JSONDecodeError, TypeError):
-            pbl_history = []
+    if not allow_resume:
+        if last_path.is_file():
+            print(
+                f"[piggn] resume disabled — ignoring {last_path} (fresh train from epoch 1)",
+                flush=True,
+            )
+        return 1, []
     if not last_path.is_file():
         return 1, pbl_history
     try:
@@ -154,6 +189,8 @@ def _try_resume(
             opt.load_state_dict(payload["optimizer"])
         except Exception as exc:  # noqa: BLE001
             print(f"[piggn] optimizer state ignored ({exc}); fresh AdamW", flush=True)
+    else:
+        print("[piggn] checkpoint has no optimizer state; fresh AdamW", flush=True)
     done = int(payload.get("epoch", 0))
     start = done + 1
     if start > epochs:
@@ -171,6 +208,51 @@ def _try_resume(
     return start, pbl_history
 
 
+def _ensure_run_config(
+    out_dir: Path,
+    *,
+    fraction: float,
+    epochs: int,
+    batch_size: int,
+    micro_batch: int,
+    lambda_physics: float,
+    seeds: tuple[int, ...],
+    force: bool,
+) -> None:
+    """Refuse mixing DATA_FRACTION / batch knobs into an existing run folder."""
+    path = out_dir / "run_config.json"
+    wanted = {
+        "data_fraction": float(fraction),
+        "epochs": int(epochs),
+        "batch_size": int(batch_size),
+        "micro_batch": int(micro_batch),
+        "lambda_physics": float(lambda_physics),
+        "seeds": list(seeds),
+    }
+    if path.is_file():
+        try:
+            old = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"unreadable run_config at {path}: {exc}") from exc
+        mismatches = []
+        for key in ("data_fraction", "batch_size", "micro_batch", "lambda_physics"):
+            if key not in old:
+                continue
+            if abs(float(old[key]) - float(wanted[key])) > 1e-9:
+                mismatches.append(f"{key}: existing={old[key]!r} vs this run={wanted[key]!r}")
+        if mismatches and not force:
+            raise RuntimeError(
+                "run_config mismatch in "
+                f"{out_dir} — refusing to resume a different experiment:\n  - "
+                + "\n  - ".join(mismatches)
+                + "\nUse a fresh --out (default folders are fraction-tagged) "
+                "or set PIGGN_FORCE_RESUME=1 / --force-resume."
+            )
+        if mismatches and force:
+            print(f"[piggn] FORCE resume despite config mismatch: {mismatches}", flush=True)
+    path.write_text(json.dumps(wanted, indent=2), encoding="utf-8")
+
+
 def train_one_seed(
     *,
     seed: int,
@@ -186,6 +268,7 @@ def train_one_seed(
     out_dir: Path,
     scales: dict[str, float],
     rpe_norm: RpeNormStats | None,
+    allow_resume: bool = True,
 ) -> tuple[PiGnnGritV10, dict[str, dict[str, float]]]:
     set_seed(seed)
     cfg = PiGnnGritConfig()
@@ -201,7 +284,12 @@ def train_one_seed(
     fig_dir.mkdir(parents=True, exist_ok=True)
     n_steps_est = max(1, (n_train + batch_size - 1) // batch_size)
     start_epoch, pbl_history = _try_resume(
-        seed_dir=seed_dir, model=model, opt=opt, device=device, epochs=epochs
+        seed_dir=seed_dir,
+        model=model,
+        opt=opt,
+        device=device,
+        epochs=epochs,
+        allow_resume=allow_resume,
     )
     last_test: dict[str, dict[str, float]] = {}
     print(f"[piggn] checkpoints → {seed_dir.resolve()}", flush=True)
@@ -296,10 +384,24 @@ def train_one_seed(
         val_mean: float | None = None
         mean_loss = running / max(n_train, 1)
         inv = 1.0 / max(n_train, 1)
+
+        # Always refresh last.pt so KeyboardInterrupt mid-run can resume next epoch.
+        _save_checkpoint(
+            path=seed_dir / "last.pt",
+            model=model,
+            cfg=cfg,
+            seed=seed,
+            epoch=epoch,
+            epochs=epochs,
+            rpe_norm=rpe_norm,
+            val_pbl=None,
+            optimizer=opt,
+        )
+
         if report_pbl:
             if val_cache is not None:
                 t_val = _time.perf_counter()
-                val_stats = split_pbl_report(model, val_cache)
+                val_stats = split_pbl_report(model, val_cache, eval_batch=micro_batch)
                 val_s = _time.perf_counter() - t_val
                 val_mean = float(val_stats["pbl_mean"])
                 val_display = (
@@ -330,6 +432,7 @@ def train_one_seed(
                 val_pbl=val_mean,
                 optimizer=opt,
             )
+            # Overwrite last.pt with val_pbl metadata after the report.
             _save_checkpoint(
                 path=seed_dir / "last.pt",
                 model=model,
@@ -341,14 +444,15 @@ def train_one_seed(
                 val_pbl=val_mean,
                 optimizer=opt,
             )
-            pbl_history.append(
+            _append_pbl_history(
+                pbl_history,
                 {
                     "epoch": float(epoch),
                     "train_pbl": float(sum_pbl * inv),
                     "val_pbl": float(val_mean) if val_mean is not None else float("nan"),
                     "loss": float(mean_loss),
                     "L_phys_mse": float(sum_phys * inv),
-                }
+                },
             )
             (seed_dir / "pbl_history.json").write_text(
                 json.dumps(pbl_history, indent=2), encoding="utf-8"
@@ -364,14 +468,18 @@ def train_one_seed(
             except Exception as exc:  # noqa: BLE001 — plots must not abort training
                 print(f"[piggn] val PBL curve skipped: {exc}", flush=True)
             if test_caches:
-                last_test = publish_checkpoint(
-                    model=model,
-                    seed=seed,
-                    epoch=epoch,
-                    out_dir=out_dir,
-                    test_caches=test_caches,
-                    epoch_line=epoch_line,
-                )
+                try:
+                    last_test = publish_checkpoint(
+                        model=model,
+                        seed=seed,
+                        epoch=epoch,
+                        out_dir=out_dir,
+                        test_caches=test_caches,
+                        epoch_line=epoch_line,
+                        eval_batch=micro_batch,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[piggn] checkpoint publish failed (training continues): {exc}", flush=True)
         else:
             print(
                 f"seed {seed} epoch {epoch}/{epochs}  "
@@ -419,10 +527,11 @@ def evaluate_on_test_caches(
     caches: dict[str, GraphTopologyCache],
     *,
     verbose: bool = False,
+    eval_batch: int = 64,
 ) -> dict[str, dict[str, float]]:
     rows: dict[str, dict[str, float]] = {}
     for label, cache in caches.items():
-        stats = split_pbl_report(model, cache)
+        stats = split_pbl_report(model, cache, eval_batch=eval_batch)
         err = state_error_report(model, cache) if verbose else {}
         rows[label] = {**stats, **err, "n_scenarios": float(cache.split.count)}
         if verbose:
@@ -483,6 +592,7 @@ def publish_checkpoint(
     out_dir: Path,
     test_caches: dict[str, GraphTopologyCache],
     epoch_line: str,
+    eval_batch: int = 64,
 ) -> dict[str, dict[str, float]]:
     """TPGT-style checkpoint publish: test PBL → reports → bar plots + archive."""
     from piggn_grit_v10.plotting import aggregate_pbl_across_seeds, write_piggn_bar_plots
@@ -492,7 +602,9 @@ def publish_checkpoint(
     fig_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"  seed {seed} epoch {epoch}: testing held-out N/N-1/N-2/C2I…", flush=True)
-    rows = evaluate_on_test_caches(model, test_caches, verbose=False)
+    rows = evaluate_on_test_caches(
+        model, test_caches, verbose=False, eval_batch=eval_batch
+    )
     line = _test_pbl_line(seed, epoch, rows)
     print(line, flush=True)
     _write_seed_report(seed_dir, epoch, "epoch_line.txt", epoch_line)
@@ -513,14 +625,12 @@ def publish_checkpoint(
         f"(archive {archive})",
         flush=True,
     )
-    written = write_piggn_bar_plots(
+    write_piggn_bar_plots(
         out_dir=fig_dir,
         scores=scores,
         n_seeds=n_seeds,
         archive_dir=archive,
     )
-    for path in written:
-        print(f"  wrote {path.resolve()}", flush=True)
     return rows
 
 
@@ -549,7 +659,12 @@ def main() -> None:
     p.add_argument("--lr", type=float, default=DEFAULT_LR)
     p.add_argument("--lambda-physics", type=float, default=1.0)
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
-    p.add_argument("--out", type=Path, default=Path("results/piggn_grit_v10_case57_pfdelta"))
+    p.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Run folder (default results/piggn_grit_v10_case57_pfdelta_f<fraction>)",
+    )
     p.add_argument("--data-fraction", type=float, default=None)
     p.add_argument("--batch-size", type=int, default=None, help="Effective optimizer batch size")
     p.add_argument(
@@ -560,6 +675,16 @@ def main() -> None:
     )
     p.add_argument("--seeds", type=str, default="", help="Comma-separated seeds (default 0,1,2)")
     p.add_argument("--rpe-norm", action="store_true", help="Normalize RPE from train topologies only")
+    p.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="Ignore seed_*/last.pt and train from epoch 1",
+    )
+    p.add_argument(
+        "--force-resume",
+        action="store_true",
+        help="Allow resume even if run_config.json knobs differ",
+    )
     args = p.parse_args()
 
     if args.data_fraction is not None:
@@ -582,8 +707,17 @@ def main() -> None:
         else int(os.environ.get("PIGGN_BATCH_SIZE", "32"))
     )
     device = torch.device(args.device)
-    args.out.mkdir(parents=True, exist_ok=True)
+    out_dir = Path(args.out) if args.out is not None else default_out_dir(fraction)
+    out_dir.mkdir(parents=True, exist_ok=True)
     scales = {"P": 1.0, "Q": 1.0, "V": 0.01, "theta": 0.1}
+    allow_resume = not (
+        args.no_resume or os.environ.get("PIGGN_NO_RESUME", "").strip() in ("1", "true", "True")
+    )
+    force_resume = args.force_resume or os.environ.get("PIGGN_FORCE_RESUME", "").strip() in (
+        "1",
+        "true",
+        "True",
+    )
 
     print(
         "Experiment: PFDelta Task 1.1 - IEEE 57, feasible-only evaluation "
@@ -602,12 +736,23 @@ def main() -> None:
         f"lambda_physics={args.lambda_physics}",
         flush=True,
     )
+    print(f"[piggn] out → {out_dir.resolve()}  resume={'on' if allow_resume else 'off'}", flush=True)
     if batch_size > 64 and micro_batch == batch_size:
         print(
             "[piggn] warning: large batch with dense GRIT may OOM; "
             "prefer MICRO_BATCH=8..32 with BATCH_SIZE for accumulation.",
             flush=True,
         )
+    _ensure_run_config(
+        out_dir,
+        fraction=fraction,
+        epochs=epochs,
+        batch_size=batch_size,
+        micro_batch=micro_batch,
+        lambda_physics=args.lambda_physics,
+        seeds=seeds,
+        force=force_resume,
+    )
 
     print("[piggn] resolving PFDelta data root (imports train_tpgt_task11)…", flush=True)
     data_root = resolve_data_root()
@@ -626,6 +771,13 @@ def main() -> None:
         f"({len(val_split.networks)} topologies)  [disjoint from train]",
         flush=True,
     )
+    # Rough wall-time hint from the 0.1 run (~32 s/ep train on L4/T4-class).
+    ep_est_s = 32.0 * max(train_split.count / 4860.0, 0.1)
+    print(
+        f"[piggn] rough ETA ~{ep_est_s / 60.0:.1f} min/epoch × {epochs} × {len(seeds)} seeds "
+        f"(+ test every {CHECKPOINT_EVERY} epochs); resume from last.pt if interrupted",
+        flush=True,
+    )
 
     rpe_norm = fit_rpe_norm_from_split(train_split) if args.rpe_norm else None
     if rpe_norm is not None:
@@ -641,7 +793,7 @@ def main() -> None:
     test_caches = load_test_caches(data_root, device, rpe_norm)
     print(
         f"[piggn] test categories ready: {list(test_caches)}  "
-        f"figures → {(args.out / 'results').resolve()}",
+        f"figures → {(out_dir / 'results').resolve()}",
         flush=True,
     )
 
@@ -659,12 +811,16 @@ def main() -> None:
             lambda_physics=args.lambda_physics,
             batch_size=batch_size,
             micro_batch=micro_batch,
-            out_dir=args.out,
+            out_dir=out_dir,
             scales=scales,
             rpe_norm=rpe_norm,
+            allow_resume=allow_resume,
         )
         if last_test:
             all_test_reports[str(seed)] = last_test
+        del _model
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
     meta = {
         "experiment": "PFDelta Task 1.1 IEEE 57",
@@ -677,14 +833,15 @@ def main() -> None:
         "n_valid": int(val_split.count),
         "train_valid_disjoint": True,
         "rpe_norm": bool(rpe_norm),
+        "out": str(out_dir.resolve()),
         "test": all_test_reports,
-        "figures": str((args.out / "results").resolve()),
+        "figures": str((out_dir / "results").resolve()),
     }
-    summary_path = args.out / "pbl_test_summary.json"
+    summary_path = out_dir / "pbl_test_summary.json"
     summary_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-    print(f"\n=== PBL summary (p.u. on 100 MVA base) ===", flush=True)
+    print("\n=== PBL summary (p.u. on 100 MVA base) ===", flush=True)
     print(f"wrote {summary_path}", flush=True)
-    print(f"figures → {(args.out / 'results').resolve()}", flush=True)
+    print(f"figures → {(out_dir / 'results').resolve()}", flush=True)
     print(f"n_train={train_split.count}  n_valid={val_split.count}  fraction={fraction}", flush=True)
     header = f"{'category':<8}  " + "  ".join(f"seed{s}_mean" for s in seeds)
     print(header, flush=True)
