@@ -273,11 +273,17 @@ def load_test_caches(
     device: torch.device,
     rpe_norm: RpeNormStats | None,
 ) -> dict[str, GraphTopologyCache]:
-    """Load full N / N-1 / N-2 test once (expensive parquet); reuse across seeds."""
+    """Load full N / N-1 / N-2 (/ C2I) test once; reuse across seeds."""
     caches: dict[str, GraphTopologyCache] = {}
     for label, split_name, topo, cond in TEST_CATEGORIES:
         print(f"\n=== loading test {label} ({split_name}/{topo}/{cond}) ===", flush=True)
-        split = load_test_category(data_root, split_name, topo, cond, label.replace("-", "_"))
+        try:
+            split = load_test_category(
+                data_root, split_name, topo, cond, label.replace("-", "_")
+            )
+        except FileNotFoundError as exc:
+            print(f"[piggn] skip test {label}: {exc}", flush=True)
+            continue
         caches[label] = GraphTopologyCache(split, device, rpe_norm=rpe_norm)
     return caches
 
@@ -430,7 +436,10 @@ def main() -> None:
             rpe_norm=rpe_norm,
         )
 
-    print("\n=== loading test splits once (full N/N-1/N-2; not cut by DATA_FRACTION) ===", flush=True)
+    print(
+        "\n=== loading test splits once (full N/N-1/N-2/C2I; not cut by DATA_FRACTION) ===",
+        flush=True,
+    )
     test_caches = load_test_caches(data_root, device, rpe_norm)
     all_test_reports: dict[str, dict[str, dict[str, float]]] = {}
     for seed, model in models.items():
@@ -438,7 +447,7 @@ def main() -> None:
         all_test_reports[str(seed)] = evaluate_on_test_caches(model, test_caches)
 
     meta = {
-        "experiment": "PFDelta Task 1.1 IEEE 57 feasible-only",
+        "experiment": "PFDelta Task 1.1 IEEE 57",
         "data_fraction": fraction,
         "epochs": epochs,
         "seeds": list(seeds),
@@ -458,11 +467,29 @@ def main() -> None:
     header = f"{'category':<8}  " + "  ".join(f"seed{s}_mean" for s in seeds)
     print(header, flush=True)
     for label, _, _, _ in TEST_CATEGORIES:
+        if label not in test_caches:
+            continue
         cells = []
         for seed in seeds:
             val = all_test_reports.get(str(seed), {}).get(label, {}).get("pbl_mean", float("nan"))
             cells.append(f"{val:.6g}")
         print(f"{label:<8}  " + "  ".join(cells), flush=True)
+
+    from piggn_grit_v10.plotting import aggregate_pbl_across_seeds, write_piggn_bar_plots
+
+    scores = aggregate_pbl_across_seeds(all_test_reports)
+    if scores:
+        print("\n=== comparative bar plots (TPGT-style) ===", flush=True)
+        bar_dir = args.out / "results"
+        archive = args.out / "bar_plots" / "final"
+        write_piggn_bar_plots(
+            out_dir=bar_dir,
+            scores=scores,
+            n_seeds=len(seeds),
+            archive_dir=archive,
+        )
+    else:
+        print("[piggn] no test PBL scores — skipping bar plots", flush=True)
 
 
 if __name__ == "__main__":

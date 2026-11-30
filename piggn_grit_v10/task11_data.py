@@ -38,6 +38,8 @@ TEST_CATEGORIES = (
     ("N", "test", "n", "feasible"),
     ("N-1", "test", "n-1", "feasible"),
     ("N-2", "test", "n-2", "feasible"),
+    # Same C2I (nose) slot TPGT uses for Figure-4 bars; skipped if parquet missing.
+    ("C2I", "test", "n", "nose"),
 )
 
 

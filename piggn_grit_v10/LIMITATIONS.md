@@ -26,7 +26,7 @@ For each scenario topology `Network`: local series edges, shunt row-sums, `Y`, s
 - **Train** = `train/n/feasible` only (cut by `DATA_FRACTION`).
 - **Valid** = `valid/n/feasible` only — **disjoint** from train; used for logging / checkpoint selection.
 - **Test** = full feasible `N`, `N−1`, `N−2` (fraction does not shrink test).
-- Close-to-infeasible (C2I / nose) test samples are **excluded** in this baseline.
+- Close-to-infeasible (C2I / nose) is scored for Figure-4-style bars when the parquet pack is present; training remains feasible-only.
 - Default `DATA_FRACTION=0.1` is a **10% training-data, feasible-only** PFΔ Task 1.1 experiment — not a full paper reproduction.
 
 ## Training / model capacity
