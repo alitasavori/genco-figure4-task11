@@ -96,8 +96,83 @@ def fraction_slug(fraction: float) -> str:
     return f"f{text}"
 
 
+# Untagged folder from early Colab runs (before fraction-tagged outs).
+LEGACY_OUT_DIR = Path("results/piggn_grit_v10_case57_pfdelta")
+EXPERIMENT_OUT_PREFIX = "piggn_grit_v10_case57_pfdelta"
+
+
 def default_out_dir(fraction: float) -> Path:
-    return Path(f"results/piggn_grit_v10_case57_pfdelta_{fraction_slug(fraction)}")
+    return Path(f"results/{EXPERIMENT_OUT_PREFIX}_{fraction_slug(fraction)}")
+
+
+def candidate_resume_dirs(out_dir: Path, fraction: float) -> list[Path]:
+    """Ordered unique run folders that may hold a compatible ``seed_*/last.pt``.
+
+    Prefer the current fraction-tagged out, then legacy untagged, then other
+    ``…_pfdelta_f*`` siblings of the same experiment stem (architecture is
+    shared across DATA_FRACTION).
+    """
+    tagged = default_out_dir(fraction)
+    ordered: list[Path] = [Path(out_dir), tagged, LEGACY_OUT_DIR]
+    parent = LEGACY_OUT_DIR.parent
+    if parent.is_dir():
+        siblings: list[tuple[float, Path]] = []
+        for child in parent.iterdir():
+            if not child.is_dir():
+                continue
+            name = child.name
+            if name == LEGACY_OUT_DIR.name:
+                continue
+            if not name.startswith(f"{EXPERIMENT_OUT_PREFIX}_"):
+                continue
+            mtime = 0.0
+            for last in child.glob("seed_*/last.pt"):
+                try:
+                    mtime = max(mtime, last.stat().st_mtime)
+                except OSError:
+                    pass
+            siblings.append((mtime, child))
+        siblings.sort(key=lambda t: t[0], reverse=True)
+        ordered.extend(path for _, path in siblings)
+
+    uniq: list[Path] = []
+    seen: set[str] = set()
+    for path in ordered:
+        key = str(path.resolve()) if path.exists() else str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        uniq.append(path)
+    return uniq
+
+
+def iter_resume_checkpoints(
+    out_dir: Path,
+    *,
+    fraction: float,
+    seed: int,
+) -> tuple[list[Path], list[Path]]:
+    """Return ``(existing last.pt paths in search order, searched seed dirs)``."""
+    searched: list[Path] = []
+    found: list[Path] = []
+    for root in candidate_resume_dirs(out_dir, fraction):
+        seed_root = root / f"seed_{seed}"
+        searched.append(seed_root)
+        last = seed_root / "last.pt"
+        if last.is_file():
+            found.append(last)
+    return found, searched
+
+
+def resolve_resume_checkpoint(
+    out_dir: Path,
+    *,
+    fraction: float,
+    seed: int,
+) -> tuple[Path | None, list[Path]]:
+    """Return ``(first last.pt path or None, searched seed dirs)``."""
+    found, searched = iter_resume_checkpoints(out_dir, fraction=fraction, seed=seed)
+    return (found[0] if found else None), searched
 
 
 def _save_checkpoint(
@@ -152,59 +227,185 @@ def _append_pbl_history(history: list[dict[str, float]], row: dict[str, float]) 
     history.append(row)
 
 
+def _checkpoint_config_compatible(payload: dict, model: PiGnnGritV10) -> str | None:
+    """Return a short reason if checkpoint config is incompatible, else None."""
+    cfg = payload.get("config")
+    if cfg is None:
+        return None
+    want = model.cfg
+    fields = ("d", "d_e", "d_p", "k_layers", "heads")
+    if isinstance(cfg, PiGnnGritConfig):
+        got = {k: getattr(cfg, k) for k in fields}
+    elif isinstance(cfg, dict):
+        got = {k: cfg.get(k) for k in fields if k in cfg}
+    else:
+        return None
+    mismatches = []
+    for key, val in got.items():
+        if val is None:
+            continue
+        if int(val) != int(getattr(want, key)):
+            mismatches.append(f"{key}: ckpt={val!r} now={getattr(want, key)!r}")
+    if mismatches:
+        return "config mismatch (" + "; ".join(mismatches) + ")"
+    return None
+
+
+def _try_load_resume_payload(
+    last_path: Path,
+    *,
+    model: PiGnnGritV10,
+    opt: torch.optim.Optimizer,
+    device: torch.device,
+    quiet: bool = False,
+) -> tuple[dict | None, str | None]:
+    """Try to load ``last.pt``. Returns ``(payload, error_reason)``."""
+    try:
+        payload = torch.load(last_path, map_location=device, weights_only=False)
+    except TypeError:
+        try:
+            payload = torch.load(last_path, map_location=device)
+        except Exception as exc:  # noqa: BLE001
+            return None, f"load failed: {exc}"
+    except Exception as exc:  # noqa: BLE001 — corrupt ckpt
+        return None, f"load failed: {exc}"
+    if not isinstance(payload, dict) or "model" not in payload:
+        return None, "missing model weights"
+    cfg_reason = _checkpoint_config_compatible(payload, model)
+    if cfg_reason is not None:
+        return None, cfg_reason
+    try:
+        incompatible = model.load_state_dict(payload["model"], strict=True)
+        missing = list(getattr(incompatible, "missing_keys", []) or [])
+        unexpected = list(getattr(incompatible, "unexpected_keys", []) or [])
+        if missing or unexpected:
+            return None, f"state_dict keys missing={missing} unexpected={unexpected}"
+    except Exception as exc:  # noqa: BLE001
+        return None, f"incompatible weights: {exc}"
+    if "optimizer" in payload:
+        try:
+            opt.load_state_dict(payload["optimizer"])
+        except Exception as exc:  # noqa: BLE001
+            if not quiet:
+                print(f"[piggn] optimizer state ignored ({exc}); fresh AdamW", flush=True)
+    elif not quiet:
+        print("[piggn] checkpoint has no optimizer state; fresh AdamW", flush=True)
+    return payload, None
+
+
 def _try_resume(
     *,
     seed_dir: Path,
+    out_dir: Path,
+    fraction: float,
+    seed: int,
     model: PiGnnGritV10,
     opt: torch.optim.Optimizer,
     device: torch.device,
     epochs: int,
     allow_resume: bool,
 ) -> tuple[int, list[dict[str, float]]]:
-    """Load ``last.pt`` if present. Returns (start_epoch, pbl_history)."""
+    """Load ``last.pt`` from current or legacy/sibling run dirs. Returns (start_epoch, pbl_history)."""
     pbl_history = _load_pbl_history(seed_dir)
-    last_path = seed_dir / "last.pt"
+    local_last = seed_dir / "last.pt"
     if not allow_resume:
-        if last_path.is_file():
+        if local_last.is_file():
             print(
-                f"[piggn] resume disabled — ignoring {last_path} (fresh train from epoch 1)",
+                f"[piggn] resume disabled — ignoring {local_last} (fresh train from epoch 1)",
                 flush=True,
             )
+        else:
+            print("[piggn] resume disabled — starting epoch 1", flush=True)
         return 1, []
-    if not last_path.is_file():
+
+    candidates, searched = iter_resume_checkpoints(out_dir, fraction=fraction, seed=seed)
+    if not candidates:
+        dirs_s = ", ".join(str(p) for p in searched) or str(seed_dir)
+        print(
+            f"[piggn] resume: no last.pt in {dirs_s}; starting epoch 1",
+            flush=True,
+        )
         return 1, pbl_history
-    try:
-        payload = torch.load(last_path, map_location=device, weights_only=False)
-    except TypeError:
-        payload = torch.load(last_path, map_location=device)
-    except Exception as exc:  # noqa: BLE001 — corrupt ckpt → train from scratch
-        print(f"[piggn] resume skipped ({last_path.name}): {exc}", flush=True)
-        return 1, pbl_history
-    if not isinstance(payload, dict) or "model" not in payload:
-        print(f"[piggn] resume skipped: {last_path} missing model weights", flush=True)
-        return 1, pbl_history
-    model.load_state_dict(payload["model"])
-    if "optimizer" in payload:
+
+    # Prefer highest epoch among compatible candidates so a weak fraction-tagged
+    # epoch-1 last.pt does not hide a legacy ep24 checkpoint.
+    best: tuple[int, int, Path, dict] | None = None  # (epoch, -rank, path, payload)
+    skip_notes: list[str] = []
+    clean_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    clean_opt = opt.state_dict()
+    for rank, cand in enumerate(candidates):
+        model.load_state_dict(clean_state)
         try:
-            opt.load_state_dict(payload["optimizer"])
-        except Exception as exc:  # noqa: BLE001
-            print(f"[piggn] optimizer state ignored ({exc}); fresh AdamW", flush=True)
-    else:
-        print("[piggn] checkpoint has no optimizer state; fresh AdamW", flush=True)
-    done = int(payload.get("epoch", 0))
+            opt.load_state_dict(clean_opt)
+        except Exception:  # noqa: BLE001
+            pass
+        trial_payload, err = _try_load_resume_payload(
+            cand, model=model, opt=opt, device=device, quiet=True
+        )
+        if trial_payload is None:
+            skip_notes.append(f"{cand} ({err})")
+            continue
+        done_ep = int(trial_payload.get("epoch", 0))
+        key = (done_ep, -rank)
+        if best is None or key > (best[0], best[1]):
+            best = (done_ep, -rank, cand, trial_payload)
+
+    for note in skip_notes:
+        print(f"[piggn] resume skipped: {note}", flush=True)
+
+    if best is None:
+        model.load_state_dict(clean_state)
+        try:
+            opt.load_state_dict(clean_opt)
+        except Exception:  # noqa: BLE001
+            pass
+        print(
+            f"[piggn] resume: no compatible last.pt among {len(candidates)} candidate(s); "
+            "starting epoch 1",
+            flush=True,
+        )
+        return 1, pbl_history
+
+    done, _neg_rank, last_path, _payload_probe = best
+    model.load_state_dict(clean_state)
+    try:
+        opt.load_state_dict(clean_opt)
+    except Exception:  # noqa: BLE001
+        pass
+    payload, err = _try_load_resume_payload(
+        last_path, model=model, opt=opt, device=device, quiet=False
+    )
+    if payload is None:
+        print(
+            f"[piggn] resume: failed to re-load chosen {last_path} ({err}); starting epoch 1",
+            flush=True,
+        )
+        return 1, pbl_history
+
+    src_history = _load_pbl_history(last_path.parent)
+    if src_history:
+        pbl_history = src_history
+
     start = done + 1
+    val_note = payload.get("val_pbl_mean")
+    val_s = f" val_pbl={float(val_note):.6g}" if val_note is not None else ""
+    print(
+        f"[piggn] resume loaded {last_path} epoch={done}{val_s}",
+        flush=True,
+    )
+    if last_path.parent.resolve() != seed_dir.resolve():
+        print(
+            f"[piggn] resume: using fallback ckpt from another run folder; "
+            f"will write new checkpoints to {seed_dir}",
+            flush=True,
+        )
     if start > epochs:
         print(
             f"[piggn] seed already finished through epoch {done}/{epochs} ({last_path})",
             flush=True,
         )
         return start, pbl_history
-    val_note = payload.get("val_pbl_mean")
-    val_s = f"  val_pbl={float(val_note):.6g}" if val_note is not None else ""
-    print(
-        f"[piggn] resumed from {last_path.name} (epoch {done}{val_s}) → next epoch {start}",
-        flush=True,
-    )
+    print(f"[piggn] continuing from epoch {start}", flush=True)
     return start, pbl_history
 
 
@@ -269,6 +470,7 @@ def train_one_seed(
     scales: dict[str, float],
     rpe_norm: RpeNormStats | None,
     allow_resume: bool = True,
+    data_fraction: float | None = None,
 ) -> tuple[PiGnnGritV10, dict[str, dict[str, float]]]:
     set_seed(seed)
     cfg = PiGnnGritConfig()
@@ -283,8 +485,12 @@ def train_one_seed(
     fig_dir = out_dir / "results"
     fig_dir.mkdir(parents=True, exist_ok=True)
     n_steps_est = max(1, (n_train + batch_size - 1) // batch_size)
+    fraction = float(data_fraction) if data_fraction is not None else parse_data_fraction()
     start_epoch, pbl_history = _try_resume(
         seed_dir=seed_dir,
+        out_dir=out_dir,
+        fraction=fraction,
+        seed=seed,
         model=model,
         opt=opt,
         device=device,
@@ -737,6 +943,12 @@ def main() -> None:
         flush=True,
     )
     print(f"[piggn] out → {out_dir.resolve()}  resume={'on' if allow_resume else 'off'}", flush=True)
+    if allow_resume:
+        print(
+            "[piggn] resume will fall back to legacy/untagged and sibling "
+            f"{EXPERIMENT_OUT_PREFIX}_f* checkpoints if current out has no last.pt",
+            flush=True,
+        )
     if batch_size > 64 and micro_batch == batch_size:
         print(
             "[piggn] warning: large batch with dense GRIT may OOM; "
@@ -815,6 +1027,7 @@ def main() -> None:
             scales=scales,
             rpe_norm=rpe_norm,
             allow_resume=allow_resume,
+            data_fraction=fraction,
         )
         if last_test:
             all_test_reports[str(seed)] = last_test

@@ -53,7 +53,12 @@ from piggn_grit_v10.task11_data import (
     parse_data_fraction,
     resolve_data_root,
 )
-from piggn_grit_v10.train_pfdelta_task11 import default_out_dir, set_seed
+from piggn_grit_v10.train_pfdelta_task11 import (
+    candidate_resume_dirs,
+    default_out_dir,
+    resolve_resume_checkpoint,
+    set_seed,
+)
 
 
 SCALES = {"P": 1.0, "Q": 1.0, "V": 0.01, "theta": 0.1}
@@ -450,24 +455,13 @@ def single_scenario_overfit(
 
 
 def _candidate_ckpt_dirs(out_dir: Path, fraction: float) -> list[Path]:
-    """Prefer fraction-tagged out_dir; also try legacy untagged folder from early Colab runs."""
-    tagged = default_out_dir(fraction)
-    legacy = Path("results/piggn_grit_v10_case57_pfdelta")
-    ordered = [Path(out_dir), tagged, legacy]
-    uniq: list[Path] = []
-    for path in ordered:
-        rp = path.resolve() if path.exists() else path
-        if rp not in uniq:
-            uniq.append(rp)
-    return uniq
+    """Prefer fraction-tagged out_dir; also try legacy / sibling fraction folders."""
+    return candidate_resume_dirs(out_dir, fraction)
 
 
 def resolve_checkpoint_path(out_dir: Path, *, fraction: float, seed: int = 0) -> Path | None:
-    for root in _candidate_ckpt_dirs(out_dir, fraction):
-        last = root / f"seed_{seed}" / "last.pt"
-        if last.is_file():
-            return last
-    return None
+    path, _searched = resolve_resume_checkpoint(out_dir, fraction=fraction, seed=seed)
+    return path
 
 
 def checkpoint_compatibility(
