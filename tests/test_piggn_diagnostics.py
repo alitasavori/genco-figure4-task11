@@ -57,16 +57,25 @@ def test_microbatch_grad_matches_full_mean():
         l_phys = power_physics_loss(pred, g.ybus)
         return parts["sup"] + lam * l_phys
 
+    def flat_grad():
+        chunks = []
+        for p in params:
+            if p.grad is None:
+                chunks.append(p.detach().new_zeros(p.numel()))
+            else:
+                chunks.append(p.grad.detach().reshape(-1))
+        return torch.cat(chunks)
+
     model.zero_grad(set_to_none=True)
     for start in range(0, bs, micro):
         xb = x0[start : start + micro]
         tb = target[start : start + micro]
         (loss_on(xb, tb) * (xb.shape[0] / bs)).backward()
-    g_micro = torch.cat([p.grad.detach().reshape(-1) for p in params])
+    g_micro = flat_grad()
 
     model.zero_grad(set_to_none=True)
     loss_on(x0, target).backward()
-    g_full = torch.cat([p.grad.detach().reshape(-1) for p in params])
+    g_full = flat_grad()
 
     rel = (g_micro - g_full).norm() / g_full.norm().clamp_min(1e-12)
     assert float(rel) < 1e-5
