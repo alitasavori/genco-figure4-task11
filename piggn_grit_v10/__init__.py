@@ -1,0 +1,21 @@
+"""Physics-Informed GNN–GRIT foundation model — implementation specification v1.0."""
+
+from piggn_grit_v10.graph import (
+    PowerFlowGraph,
+    graph_from_matpower_case,
+    initialize_physical_state,
+)
+from piggn_grit_v10.losses import power_physics_loss, supervised_loss
+from piggn_grit_v10.model import PiGnnGritConfig, PiGnnGritV10
+from piggn_grit_v10.rpe import compute_spectral_rpe
+
+__all__ = [
+    "PowerFlowGraph",
+    "PiGnnGritConfig",
+    "PiGnnGritV10",
+    "compute_spectral_rpe",
+    "graph_from_matpower_case",
+    "initialize_physical_state",
+    "power_physics_loss",
+    "supervised_loss",
+]
