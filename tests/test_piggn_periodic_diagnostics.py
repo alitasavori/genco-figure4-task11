@@ -106,13 +106,20 @@ def test_rpe_ablation_six_channels(tiny_caches):
     model = PiGnnGritV10()
     model.eval()
     indices = np.arange(min(4, cache.split.count), dtype=np.int64)
-    baseline, rows = collect_rpe_channel_ablation(model, cache, indices, eval_batch=2)
+    baseline, rows = collect_rpe_channel_ablation(
+        model, cache, indices, eval_batch=2, lambda_physics=1.0
+    )
     assert len(rows) == 6
     assert "pbl_mean" in baseline
+    assert "L_phys_mse" in baseline
+    assert "channel_l2" in rows[0]
+    # total_loss must be L_sup + λ L_phys, not an alias of state_mse.
+    assert abs(baseline["total_loss"] - (baseline["state_mse"] + baseline["L_phys_mse"])) < 1e-6
     weights = pair_encoder_input_weight_norms(model)
     text = format_rpe_effectiveness_diagnostics(weights, baseline, rows)
     assert "zero-ablation" in text
     assert "Z_Re" in text
+    assert "L_sup+λL_phys" in text
 
 
 def test_periodic_diagnostics_schema(tiny_caches, tmp_path):
@@ -150,3 +157,35 @@ def test_periodic_diagnostics_schema(tiny_caches, tmp_path):
         assert hdr in text
     assert "oracle PBL" in text
     assert "pred PBL" in text
+
+    # D3: GT-normalized NMSE formula present; not Var(error).
+    d3 = (report.get("D3") or {}).get("valid") or {}
+    assert "Var(target)" in str(d3.get("nmse_formula", ""))
+    assert "NMSE formula" in text
+
+    # D5: module norms partition the same combined grad (no module > global).
+    d5 = (report.get("D5") or {}).get("train") or {}
+    mods = d5.get("grad_norm_by_module") or {}
+    g_from_mods = float(d5.get("grad_norm_global_from_modules") or float("nan"))
+    g_comb = float(
+        (((d5.get("gradient_diagnostics") or {}).get("grad_norms") or {}).get("combined_full_batch"))
+        or float("nan")
+    )
+    assert mods and np.isfinite(g_from_mods) and np.isfinite(g_comb)
+    assert abs(g_from_mods - g_comb) / max(g_comb, 1e-12) < 1e-5
+    assert max(float(v) for v in mods.values()) <= g_comb * (1 + 1e-5)
+    assert "module formula" in text
+
+    # D7: relative Frobenius present (not only |||H_a||-||H_b|||).
+    d7 = (report.get("D7") or {}).get("valid") or {}
+    if not d7.get("skipped"):
+        row0 = (d7.get("layer_perturbation") or [None])[0]
+        assert row0 is not None and "rel_frobenius" in row0 and "cosine" in row0
+        assert "rel_frob" in text
+
+    # D13: joint voltage oracles.
+    d13 = (report.get("D13") or {}).get("valid") or {}
+    for key in ("oracle_all_V", "oracle_all_theta", "oracle_all_V_mag_theta"):
+        assert key in d13
+    assert "oracle_all_theta" in text
+    assert "oracle_all_V_mag_theta" in text

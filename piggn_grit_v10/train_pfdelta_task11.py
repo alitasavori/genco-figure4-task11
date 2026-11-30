@@ -795,6 +795,7 @@ def train_one_seed(
                             f"(valid sample, every {CHECKPOINT_EVERY} epochs)"
                         ),
                         eval_batch=micro_batch,
+                        lambda_physics=float(lambda_physics),
                     )
                 except Exception as exc:  # noqa: BLE001 — ablation must not abort training
                     print(f"[piggn] RPE zero-ablation skipped: {exc}", flush=True)

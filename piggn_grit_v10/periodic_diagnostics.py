@@ -407,12 +407,17 @@ def d3_prediction_accuracy(
     scales: dict[str, float],
     eval_batch: int,
 ) -> dict[str, Any]:
-    """MAE/RMSE/bias for unknowns on pred and x0; L_sup contributions."""
+    """MAE/RMSE/bias for unknowns on pred and x0; L_sup contributions.
+
+    NMSE uses ground-truth normalization:
+      NMSE = E[e^2] / (Var(target) + eps),  e = pred-target (angle-wrapped for theta).
+    (Not E[e^2]/Var(e), which collapses near 1 for unbiased errors.)
+    """
     from piggn_grit_v10.diagnostics_task11 import supervised_and_raw_errors
 
     model.eval()
     raw = supervised_and_raw_errors(model, cache, scales=scales, eval_batch=eval_batch)
-    # Extended stats: bias + NMSE on pred unknowns.
+    # Extended stats: bias + GT-normalized NMSE on pred unknowns.
     buckets: dict[str, list[float]] = {
         "PQ_V": [],
         "PQ_theta": [],
@@ -421,6 +426,7 @@ def d3_prediction_accuracy(
         "Slack_P": [],
         "Slack_Q": [],
     }
+    tgt_buckets = {k: [] for k in buckets}
     x0_buckets = {k: [] for k in buckets}
     for static, x0, target in cache.iter_same_topo_batches(np.arange(cache.split.count), eval_batch):
         pred = model.forward_batch(
@@ -436,48 +442,66 @@ def d3_prediction_accuracy(
         types = static.types
         pq, pv, slack = types == TYPE_PQ, types == TYPE_PV, types == TYPE_SLACK
 
-        def _push(dst, key, err):
-            dst[key].extend(err.reshape(-1).tolist())
+        def _push_pred(key, err, tgt):
+            buckets[key].extend(err.reshape(-1).tolist())
+            tgt_buckets[key].extend(tgt.reshape(-1).tolist())
+
+        def _push_x0(key, err):
+            x0_buckets[key].extend(err.reshape(-1).tolist())
 
         if pq.any():
-            _push(buckets, "PQ_V", (pred[:, pq, 2] - target[:, pq, 2]).cpu().numpy())
-            _push(buckets, "PQ_theta", angle_wrap_error(pred[:, pq, 3], target[:, pq, 3]).cpu().numpy())
-            _push(x0_buckets, "PQ_V", (x0[:, pq, 2] - target[:, pq, 2]).cpu().numpy())
-            _push(x0_buckets, "PQ_theta", angle_wrap_error(x0[:, pq, 3], target[:, pq, 3]).cpu().numpy())
+            _push_pred("PQ_V", (pred[:, pq, 2] - target[:, pq, 2]).cpu().numpy(), target[:, pq, 2].cpu().numpy())
+            _push_pred(
+                "PQ_theta",
+                angle_wrap_error(pred[:, pq, 3], target[:, pq, 3]).cpu().numpy(),
+                target[:, pq, 3].cpu().numpy(),
+            )
+            _push_x0("PQ_V", (x0[:, pq, 2] - target[:, pq, 2]).cpu().numpy())
+            _push_x0("PQ_theta", angle_wrap_error(x0[:, pq, 3], target[:, pq, 3]).cpu().numpy())
         if pv.any():
-            _push(buckets, "PV_Q", (pred[:, pv, 1] - target[:, pv, 1]).cpu().numpy())
-            _push(buckets, "PV_theta", angle_wrap_error(pred[:, pv, 3], target[:, pv, 3]).cpu().numpy())
-            _push(x0_buckets, "PV_Q", (x0[:, pv, 1] - target[:, pv, 1]).cpu().numpy())
-            _push(x0_buckets, "PV_theta", angle_wrap_error(x0[:, pv, 3], target[:, pv, 3]).cpu().numpy())
+            _push_pred("PV_Q", (pred[:, pv, 1] - target[:, pv, 1]).cpu().numpy(), target[:, pv, 1].cpu().numpy())
+            _push_pred(
+                "PV_theta",
+                angle_wrap_error(pred[:, pv, 3], target[:, pv, 3]).cpu().numpy(),
+                target[:, pv, 3].cpu().numpy(),
+            )
+            _push_x0("PV_Q", (x0[:, pv, 1] - target[:, pv, 1]).cpu().numpy())
+            _push_x0("PV_theta", angle_wrap_error(x0[:, pv, 3], target[:, pv, 3]).cpu().numpy())
         if slack.any():
-            _push(buckets, "Slack_P", (pred[:, slack, 0] - target[:, slack, 0]).cpu().numpy())
-            _push(buckets, "Slack_Q", (pred[:, slack, 1] - target[:, slack, 1]).cpu().numpy())
-            _push(x0_buckets, "Slack_P", (x0[:, slack, 0] - target[:, slack, 0]).cpu().numpy())
-            _push(x0_buckets, "Slack_Q", (x0[:, slack, 1] - target[:, slack, 1]).cpu().numpy())
+            _push_pred("Slack_P", (pred[:, slack, 0] - target[:, slack, 0]).cpu().numpy(), target[:, slack, 0].cpu().numpy())
+            _push_pred("Slack_Q", (pred[:, slack, 1] - target[:, slack, 1]).cpu().numpy(), target[:, slack, 1].cpu().numpy())
+            _push_x0("Slack_P", (x0[:, slack, 0] - target[:, slack, 0]).cpu().numpy())
+            _push_x0("Slack_Q", (x0[:, slack, 1] - target[:, slack, 1]).cpu().numpy())
 
-    def _err_report(src: dict[str, list[float]]) -> dict[str, Any]:
+    nmse_formula = "NMSE = E[e^2] / (Var(target) + 1e-12); e = pred-target (angle-wrapped for theta)"
+
+    def _err_report(err_src: dict[str, list[float]], tgt_src: dict[str, list[float]]) -> dict[str, Any]:
         out = {}
-        for k, vals in src.items():
+        for k, vals in err_src.items():
             arr = np.asarray(vals, dtype=np.float64)
+            tgt = np.asarray(tgt_src.get(k, []), dtype=np.float64)
             if arr.size == 0:
                 out[k] = {"mae": float("nan"), "rmse": float("nan"), "bias": float("nan"), "nmse": float("nan")}
                 continue
             mse = float((arr**2).mean())
-            var = float(np.var(arr - arr.mean())) if arr.size > 1 else float("nan")
+            # GT variability in the denominator (not Var(error)).
+            var_tgt = float(np.var(tgt)) if tgt.size > 1 else float("nan")
             out[k] = {
                 "mae": float(np.abs(arr).mean()),
                 "rmse": float(np.sqrt(mse)),
                 "bias": float(arr.mean()),
                 "max_abs": float(np.abs(arr).max()),
-                "nmse": float(mse / (var + 1e-12)) if np.isfinite(var) else float("nan"),
+                "nmse": float(mse / (var_tgt + 1e-12)) if np.isfinite(var_tgt) else float("nan"),
+                "var_target": var_tgt,
                 "n": int(arr.size),
             }
         return out
 
     return {
         "supervised": raw,
-        "pred_errors": _err_report(buckets),
-        "x0_errors": _err_report(x0_buckets),
+        "pred_errors": _err_report(buckets, tgt_buckets),
+        "x0_errors": _err_report(x0_buckets, tgt_buckets),
+        "nmse_formula": nmse_formula,
         "scales": dict(scales),
     }
 
@@ -498,7 +522,15 @@ def d5_grad_interaction(
     eval_batch: int,
     optimizer: torch.optim.Optimizer | None = None,
 ) -> dict[str, Any]:
-    """g_sup / g_phys norms, cosine, λ-ratio; module groups; param norms."""
+    """g_sup / g_phys norms, cosine, λ-ratio; module groups; param norms.
+
+    Module norms are partitions of the *same* combined full-batch gradient that
+    produces ``||g_comb||`` (not a second forward / different batch):
+      ||g_M|| = sqrt(sum_{p in M} ||g_p||^2)
+      ||g_all||^2 = sum_M ||g_M||^2   (MODULE_GROUPS cover all trainable params)
+    Individual ||g_M|| can be large, but no single module may exceed ||g_all||;
+    sum_M ||g_M|| (sum of norms) may exceed ||g_all|| (triangle inequality).
+    """
     from piggn_grit_v10.diagnostics_task11 import gradient_diagnostics
 
     was_training = model.training
@@ -511,25 +543,10 @@ def d5_grad_interaction(
         micro_batch=min(8, eval_batch),
         seed=DIAG_SEED,
     )
-    # Module-group grad norms on one supervised+phys forward.
-    model.train()
-    model.zero_grad(set_to_none=True)
-    order = np.arange(min(cache.split.count, max(4, eval_batch // 4)))
-    static, x0, target = next(cache.iter_same_topo_batches(order, min(8, max(order.size, 1))))
-    pred = model.forward_batch(
-        x0=x0,
-        types=static.types,
-        edge_attr=static.edge_attr,
-        edge_index=static.edge_index,
-        spectral_rpe=static.spectral_rpe,
-        island_mask=static.island_mask,
-        ground_index=static.ground_index,
-        num_buses=static.num_buses,
-    )
-    parts = supervised_loss_components(pred, target, static.types, scales)
-    loss = parts["sup"] + float(lambda_physics) * power_physics_loss(pred, static.ybus)
-    loss.backward()
+    # Module-group norms from leftover param.grads of the combined_full_batch backward
+    # inside gradient_diagnostics (same vector as ||g_comb||). Do NOT re-forward.
     by_module: dict[str, float] = {}
+    sq_sum = 0.0
     for name in MODULE_GROUPS:
         mod = getattr(model, name, None)
         if mod is None:
@@ -539,6 +556,9 @@ def d5_grad_interaction(
             if p.grad is not None:
                 total += float(p.grad.detach().norm() ** 2)
         by_module[name] = float(np.sqrt(total))
+        sq_sum += total
+    global_from_modules = float(np.sqrt(sq_sum))
+    g_comb = float(((report.get("grad_norms") or {}).get("combined_full_batch")) or float("nan"))
     param_norm = float(
         torch.sqrt(sum(p.detach().norm() ** 2 for p in model.parameters() if p.requires_grad))
     )
@@ -546,16 +566,7 @@ def d5_grad_interaction(
     if optimizer is not None:
         # Hypothetical AdamW step size proxy without stepping: lr * ||grad|| (rough).
         lr = float(optimizer.param_groups[0].get("lr", float("nan")))
-        gnorm = float(
-            torch.sqrt(
-                sum(
-                    (p.grad.detach().norm() ** 2)
-                    for p in model.parameters()
-                    if p.grad is not None
-                )
-            )
-        )
-        update_norm = lr * gnorm if np.isfinite(lr) else float("nan")
+        update_norm = lr * g_comb if np.isfinite(lr) and np.isfinite(g_comb) else float("nan")
     model.zero_grad(set_to_none=True)
     if was_training:
         model.train()
@@ -564,6 +575,11 @@ def d5_grad_interaction(
     return {
         "gradient_diagnostics": report,
         "grad_norm_by_module": by_module,
+        "grad_norm_global_from_modules": global_from_modules,
+        "module_grad_formula": (
+            "||g_M||=sqrt(sum_{p in M} ||g_p||^2) on same combined_full_batch grad as ||g_comb||; "
+            "sum_M ||g_M||^2 == ||g_comb||^2"
+        ),
         "param_norm": param_norm,
         "update_norm_proxy": update_norm,
     }
@@ -613,7 +629,14 @@ def d6_layerwise_grads(model: PiGnnGritV10, cache: GraphTopologyCache, *, scales
 
 @torch.no_grad()
 def d7_op_info_propagation(model: PiGnnGritV10, cache: GraphTopologyCache, *, eval_batch: int) -> dict[str, Any]:
-    """Intermediates across composite layers for two OPs on the same topology + load perturbation."""
+    """Intermediates across composite layers for two OPs on the same topology + load perturbation.
+
+    Primary distance is relative Frobenius on embeddings (OP0 base vs 1% P/Q pert):
+      rel_frob = ||H_base - H_pert||_F / (||H_base||_F + eps)
+      cosine   = cos(flatten(H_base), flatten(H_pert))
+    ``abs_h_norm_delta`` = |||H_pert|| - ||H_base||| is kept only as a secondary diagnostic
+    (norm-of-diff is *not* the same as diff-of-norms).
+    """
     model.eval()
     # Find a topology with >=2 scenarios.
     net = cache.split.network_index.cpu().numpy()
@@ -653,22 +676,53 @@ def d7_op_info_propagation(model: PiGnnGritV10, cache: GraphTopologyCache, *, ev
     )
     layer_delta = []
     for i, (a, b) in enumerate(zip(extras.get("layers", []), extras_p.get("layers", []))):
+        ha = a.get("h_phys")
+        hb = b.get("h_phys")
+        # Compare OP0 only (batch index 0) when batched.
+        if isinstance(ha, torch.Tensor) and isinstance(hb, torch.Tensor):
+            if ha.dim() == 3:
+                ha0, hb0 = ha[0], hb[0]
+            else:
+                ha0, hb0 = ha, hb
+            diff = ha0 - hb0
+            na = float(ha0.norm())
+            rel_frob = float(diff.norm() / (na + 1e-12))
+            fa = ha0.reshape(-1)
+            fb = hb0.reshape(-1)
+            cos = float(
+                torch.nn.functional.cosine_similarity(fa.unsqueeze(0), fb.unsqueeze(0)).item()
+            )
+        else:
+            rel_frob = float("nan")
+            cos = float("nan")
         layer_delta.append(
             {
                 "layer": i,
                 "h_phys_norm_base": a.get("h_phys_norm"),
                 "h_phys_norm_pert": b.get("h_phys_norm"),
-                "abs_h_norm_delta": abs(float(b.get("h_phys_norm", 0)) - float(a.get("h_phys_norm", 0))),
+                "rel_frobenius": rel_frob,
+                "cosine": cos,
+                "abs_h_norm_delta": abs(
+                    float(b.get("h_phys_norm", 0)) - float(a.get("h_phys_norm", 0))
+                ),
                 "o_norm_base": a.get("o_norm"),
                 "o_norm_pert": b.get("o_norm"),
             }
         )
+    # Drop heavy tensors before JSON serialization (norms already stored as floats).
+    layer_norms_light = []
+    for layer in extras.get("layers", []):
+        layer_norms_light.append({k: v for k, v in layer.items() if k != "h_phys"})
     return {
         "skipped": False,
         "n_ops": 2,
+        "distance_formula": (
+            "rel_frob=||H_base-H_pert||_F/(||H_base||_F+eps); "
+            "cosine on flattened H; abs_h_norm_delta=|||H_pert||-||H_base||| (secondary)"
+        ),
         "pred_op_diff": float((pred[0] - pred[1]).abs().mean()),
         "pred_pert_diff": float((pred_p[0] - pred[0]).abs().mean()),
-        "layer_norms": extras.get("layers", []),
+        "layer_norms": layer_norms_light,
         "layer_perturbation": layer_delta,
     }
 
@@ -942,7 +996,21 @@ def d13_oracle_residual(model: PiGnnGritV10, cache: GraphTopologyCache, *, eval_
         ("oracle_PV_Q", [(TYPE_PV, 1)]),
         ("oracle_Slack_P", [(TYPE_SLACK, 0)]),
         ("oracle_Slack_Q", [(TYPE_SLACK, 1)]),
-        ("oracle_all_V", [(TYPE_PQ, 2), (TYPE_PV, 2), (TYPE_SLACK, 2)]),  # PV/Slack V are known; no-op ok
+        # |V| only (PV/Slack |V| known → mostly PQ |V|); kept name for CSV continuity.
+        ("oracle_all_V", [(TYPE_PQ, 2), (TYPE_PV, 2), (TYPE_SLACK, 2)]),
+        # Joint voltage oracles.
+        ("oracle_all_theta", [(TYPE_PQ, 3), (TYPE_PV, 3), (TYPE_SLACK, 3)]),
+        (
+            "oracle_all_V_mag_theta",
+            [
+                (TYPE_PQ, 2),
+                (TYPE_PQ, 3),
+                (TYPE_PV, 2),
+                (TYPE_PV, 3),
+                (TYPE_SLACK, 2),
+                (TYPE_SLACK, 3),
+            ],
+        ),
         ("oracle_all_powers", [(TYPE_PQ, 0), (TYPE_PQ, 1), (TYPE_PV, 0), (TYPE_PV, 1), (TYPE_SLACK, 0), (TYPE_SLACK, 1)]),
         ("oracle_all_unknowns", "ALL_UNK"),
         # Coarse type groups (kept for CSV continuity).
@@ -1138,6 +1206,8 @@ def format_periodic_diagnostics_report(report: dict[str, Any]) -> str:
                 lines.append(f"  [{split}] NOT COMPUTED")
                 continue
             lines.append(f"  [{split}] scales={s.get('scales')}")
+            if s.get("nmse_formula"):
+                lines.append(f"    NMSE formula: {s.get('nmse_formula')}")
             sup = (s.get("supervised") or {}).get("supervised_scaled_mean_over_batches") or {}
             if sup:
                 lines.append(
@@ -1229,7 +1299,12 @@ def format_periodic_diagnostics_report(report: dict[str, Any]) -> str:
             )
             mods = s.get("grad_norm_by_module") or {}
             if mods:
-                lines.append("         grad_norm by module:")
+                if s.get("module_grad_formula"):
+                    lines.append(f"         module formula: {s.get('module_grad_formula')}")
+                lines.append(
+                    f"         grad_norm by module (same combined_full_batch grad; "
+                    f"sqrt(sum_M ||g_M||^2)={_fmt(s.get('grad_norm_global_from_modules'))}):"
+                )
                 for mname, gnorm in mods.items():
                     lines.append(f"           {mname:12s}  {_fmt(gnorm)}")
             lines.append(
@@ -1287,6 +1362,8 @@ def format_periodic_diagnostics_report(report: dict[str, Any]) -> str:
             if s.get("skipped"):
                 lines.append(f"  [{split}] skipped: {s.get('reason')}")
                 continue
+            if s.get("distance_formula"):
+                lines.append(f"  [{split}] formula: {s.get('distance_formula')}")
             lines.append(
                 f"  [{split}] pred_op_diff={_fmt(s.get('pred_op_diff'))}  "
                 f"pred_pert_diff={_fmt(s.get('pred_pert_diff'))}"
@@ -1295,12 +1372,13 @@ def format_periodic_diagnostics_report(report: dict[str, Any]) -> str:
                 lines.append(
                     f"    L{row.get('layer')}: h_norm {_fmt(row.get('h_phys_norm_base'))} -> "
                     f"{_fmt(row.get('h_phys_norm_pert'))}  "
-                    f"|dh|={_fmt(row.get('abs_h_norm_delta'))}  "
+                    f"rel_frob={_fmt(row.get('rel_frobenius'))}  "
+                    f"cos={_fmt(row.get('cosine'))}  "
+                    f"|Δ||H|||={_fmt(row.get('abs_h_norm_delta'))}  "
                     f"o_norm {_fmt(row.get('o_norm_base'))}/{_fmt(row.get('o_norm_pert'))}"
                 )
             lines.append(
-                "    NOT COMPUTED: per-tensor mean/std; relative Frobenius; "
-                "cosine between OPs; across-OP variance; effective rank; "
+                "    NOT COMPUTED: per-tensor mean/std; across-OP variance; effective rank; "
                 "full capture points (raw/enc/MPNN msg/MPNN out/GRIT/pre-LN/post-LN/pair/decoder)"
             )
 
@@ -1486,7 +1564,9 @@ def format_periodic_diagnostics_report(report: dict[str, Any]) -> str:
                 "oracle_PV_Q",
                 "oracle_Slack_P",
                 "oracle_Slack_Q",
-                "oracle_all_V",
+                "oracle_all_V",  # |V| magnitudes only
+                "oracle_all_theta",
+                "oracle_all_V_mag_theta",
                 "oracle_all_powers",
                 "oracle_all_unknowns",
                 "oracle_PQ",

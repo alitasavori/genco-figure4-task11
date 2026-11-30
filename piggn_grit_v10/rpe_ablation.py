@@ -81,9 +81,14 @@ def eval_batch_pbl(
     *,
     spectral_rpe: torch.Tensor | None = None,
     eval_batch: int = 64,
+    lambda_physics: float = 1.0,
 ) -> dict[str, float]:
-    """Mean / max / p95 PBL on ``indices``; optional RPE override (ablation)."""
-    from piggn_grit_v10.losses import supervised_loss
+    """Mean / max / p95 PBL on ``indices``; optional RPE override (ablation).
+
+    ``state_mse`` is supervised L_sup only. ``total_loss`` is the training objective
+    stand-in ``L_sup + λ L_phys`` (not a synonym for state_mse).
+    """
+    from piggn_grit_v10.losses import power_physics_loss, supervised_loss
 
     model.eval()
     idx = np.asarray(indices, dtype=np.int64)
@@ -93,12 +98,15 @@ def eval_batch_pbl(
             "pbl_max": float("nan"),
             "pbl_p95": float("nan"),
             "state_mse": float("nan"),
+            "L_phys_mse": float("nan"),
             "total_loss": float("nan"),
+            "lambda_physics": float(lambda_physics),
             "n_cases": 0.0,
         }
     scenario_means: list[float] = []
     bus_chunks: list[np.ndarray] = []
     state_acc = 0.0
+    phys_acc = 0.0
     with torch.no_grad():
         for start in range(0, idx.size, max(1, int(eval_batch))):
             chunk = idx[start : start + int(eval_batch)]
@@ -118,20 +126,24 @@ def eval_batch_pbl(
             per_bus = pbl_per_bus(residual)
             scenario_means.extend(per_bus.mean(dim=-1).tolist())
             bus_chunks.append(per_bus.reshape(-1).cpu().numpy())
-            state_acc += float(supervised_loss(pred, target, static.types).detach()) * int(
-                chunk.size
-            )
+            w = int(chunk.size)
+            state_acc += float(supervised_loss(pred, target, static.types).detach()) * w
+            phys_acc += float(power_physics_loss(pred, static.ybus).detach()) * w
     model.train()
     flat = np.concatenate(bus_chunks) if bus_chunks else np.array([], dtype=np.float64)
     n = float(idx.size)
     pbl_mean = float(np.mean(scenario_means)) if scenario_means else float("nan")
     state_mse = state_acc / max(n, 1.0)
+    l_phys = phys_acc / max(n, 1.0)
+    total_loss = state_mse + float(lambda_physics) * l_phys
     return {
         "pbl_mean": pbl_mean,
         "pbl_max": float(flat.max()) if flat.size else float("nan"),
         "pbl_p95": float(np.quantile(flat, 0.95)) if flat.size else float("nan"),
         "state_mse": float(state_mse),
-        "total_loss": float(state_mse),  # TPGT field name; PI-GNN ablation uses state as stand-in
+        "L_phys_mse": float(l_phys),
+        "total_loss": float(total_loss),
+        "lambda_physics": float(lambda_physics),
         "n_cases": n,
     }
 
@@ -142,10 +154,13 @@ def collect_rpe_channel_ablation(
     indices: np.ndarray,
     *,
     eval_batch: int = 64,
+    lambda_physics: float = 1.0,
 ) -> tuple[dict[str, float], list[dict[str, float]]]:
     """Zero each spectral RPE channel one-by-one; compare to the full-RPE baseline.
 
     Covers every entry of ``RPE_FEATURE_NAMES`` (6-ch Version 1.0).
+    ``delta_total_loss`` uses ``L = L_sup + λ L_phys`` (not state_mse alone).
+    Also reports ``channel_l2`` of the zeroed RPE input plane (perturbation-magnitude confound).
     """
     if len(RPE_FEATURE_NAMES) != RPE_DIM:
         raise RuntimeError(
@@ -158,7 +173,9 @@ def collect_rpe_channel_ablation(
             "pbl_max": float("nan"),
             "pbl_p95": float("nan"),
             "state_mse": float("nan"),
+            "L_phys_mse": float("nan"),
             "total_loss": float("nan"),
+            "lambda_physics": float(lambda_physics),
             "n_cases": 0.0,
         }
         rows = [
@@ -167,9 +184,12 @@ def collect_rpe_channel_ablation(
                 "channel": int(channel),
                 "delta_pbl_mean": float("nan"),
                 "delta_state_mse": float("nan"),
+                "delta_L_phys_mse": float("nan"),
                 "delta_total_loss": float("nan"),
+                "channel_l2": float("nan"),
                 "pbl_mean": float("nan"),
                 "state_mse": float("nan"),
+                "L_phys_mse": float("nan"),
                 "total_loss": float("nan"),
             }
             for channel, name in enumerate(RPE_FEATURE_NAMES)
@@ -180,13 +200,22 @@ def collect_rpe_channel_ablation(
     if not np.all(nids == nids[0]):
         raise ValueError("collect_rpe_channel_ablation requires a single topology")
     static, _x0, _tgt = cache.batch_tensors(idx[:1])
-    baseline = eval_batch_pbl(model, cache, idx, eval_batch=eval_batch)
+    baseline = eval_batch_pbl(
+        model, cache, idx, eval_batch=eval_batch, lambda_physics=lambda_physics
+    )
     rows: list[dict[str, float]] = []
     for channel, name in enumerate(RPE_FEATURE_NAMES):
         rpe_ablated = static.spectral_rpe.clone()
+        plane = rpe_ablated[..., channel]
+        channel_l2 = float(plane.detach().norm())
         rpe_ablated[..., channel] = 0.0
         metrics = eval_batch_pbl(
-            model, cache, idx, spectral_rpe=rpe_ablated, eval_batch=eval_batch
+            model,
+            cache,
+            idx,
+            spectral_rpe=rpe_ablated,
+            eval_batch=eval_batch,
+            lambda_physics=lambda_physics,
         )
         rows.append(
             {
@@ -194,9 +223,12 @@ def collect_rpe_channel_ablation(
                 "channel": int(channel),
                 "delta_pbl_mean": metrics["pbl_mean"] - baseline["pbl_mean"],
                 "delta_state_mse": metrics["state_mse"] - baseline["state_mse"],
+                "delta_L_phys_mse": metrics["L_phys_mse"] - baseline["L_phys_mse"],
                 "delta_total_loss": metrics["total_loss"] - baseline["total_loss"],
+                "channel_l2": channel_l2,
                 "pbl_mean": metrics["pbl_mean"],
                 "state_mse": metrics["state_mse"],
+                "L_phys_mse": metrics["L_phys_mse"],
                 "total_loss": metrics["total_loss"],
             }
         )
@@ -223,17 +255,27 @@ def format_rpe_effectiveness_diagnostics(
         )
         return "\n".join(lines)
     n_ch = len(ablation_rows)
+    lam = baseline.get("lambda_physics", float("nan"))
     lines.append(
         f"Edge/RPE zero-ablation ({n_ch} channels, one-by-one) on same batch "
-        f"(baseline PBL mean {baseline['pbl_mean']:.6g}, state_mse {baseline['state_mse']:.6g}):"
+        f"(baseline PBL mean {baseline['pbl_mean']:.6g}, "
+        f"state_mse={baseline['state_mse']:.6g}, "
+        f"L_phys={baseline.get('L_phys_mse', float('nan')):.6g}, "
+        f"L=L_sup+λL_phys λ={lam:g}):"
     )
     lines.append(
         "  Positive ΔPBL after zeroing => channel helped; negative ΔPBL => zeroing improved metrics (hurting/noisy)."
     )
+    lines.append(
+        "  Δloss = Δ(L_sup + λ L_phys); Δstate_mse = ΔL_sup only; channel_l2 = ||RPE[:,:,ch]|| before zeroing."
+    )
     for row in sorted(ablation_rows, key=lambda item: item["delta_pbl_mean"], reverse=True):
         lines.append(
             f"  {row['name']:12s} ΔPBL {row['delta_pbl_mean']:+.4g}  "
-            f"Δstate_mse {row['delta_state_mse']:+.4g}  Δloss {row['delta_total_loss']:+.4g}"
+            f"Δstate_mse {row['delta_state_mse']:+.4g}  "
+            f"ΔL_phys {row.get('delta_L_phys_mse', float('nan')):+.4g}  "
+            f"Δloss {row['delta_total_loss']:+.4g}  "
+            f"ch_L2 {row.get('channel_l2', float('nan')):.4g}"
         )
     return "\n".join(lines)
 
@@ -276,6 +318,7 @@ def run_checkpoint_edge_feature_ablation(
     tag: str = "",
     sample_count: int = ABLATION_SAMPLE_COUNT,
     eval_batch: int = 64,
+    lambda_physics: float = 1.0,
 ) -> str:
     """Zero-ablate every spectral RPE channel; print and archive on checkpoint epochs.
 
@@ -285,7 +328,7 @@ def run_checkpoint_edge_feature_ablation(
     indices = debug_sample_index(cache, network_id=net_id, count=sample_count)
     weight_rows = pair_encoder_input_weight_norms(model)
     baseline, ablation_rows = collect_rpe_channel_ablation(
-        model, cache, indices, eval_batch=eval_batch
+        model, cache, indices, eval_batch=eval_batch, lambda_physics=lambda_physics
     )
     header = "=== Edge/RPE channel zero-ablation (all channels, one-by-one)"
     if tag:
