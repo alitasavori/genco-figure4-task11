@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,7 +43,14 @@ TEST_CATEGORIES = (
 
 def _import_tpgt():
     os.environ.setdefault("GENCO_TPGT_CASE", CASE_NAME)
-    import train_tpgt_task11 as tpgt
+    if "train_tpgt_task11" not in sys.modules:
+        print("[piggn] importing train_tpgt_task11 (large module; can take ~30–90s)…", flush=True)
+        t0 = time.perf_counter()
+        import train_tpgt_task11 as tpgt
+
+        print(f"[piggn] train_tpgt_task11 imported in {time.perf_counter() - t0:.1f}s", flush=True)
+    else:
+        import train_tpgt_task11 as tpgt
 
     tpgt.apply_case_config()
     return tpgt

@@ -174,7 +174,8 @@ def train_one_seed(
                 f"{pbl_note}",
                 flush=True,
             )
-        elif epoch <= 3:
+        else:
+            # Heartbeat every epoch so Colab never looks hung.
             print(f"seed {seed}  epoch {epoch:3d}/{epochs}  {ep_s:.1f}s/ep", flush=True)
 
     ckpt = out_dir / f"seed_{seed}_last.pt"
@@ -192,23 +193,33 @@ def train_one_seed(
     return model
 
 
-def evaluate_test_categories(
-    model: PiGnnGritV10,
+def load_test_caches(
     data_root: Path,
     device: torch.device,
     rpe_norm: RpeNormStats | None,
+) -> dict[str, GraphTopologyCache]:
+    """Load full N / N-1 / N-2 test once (expensive parquet); reuse across seeds."""
+    caches: dict[str, GraphTopologyCache] = {}
+    for label, split_name, topo, cond in TEST_CATEGORIES:
+        print(f"\n=== loading test {label} ({split_name}/{topo}/{cond}) ===", flush=True)
+        split = load_test_category(data_root, split_name, topo, cond, label.replace("-", "_"))
+        caches[label] = GraphTopologyCache(split, device, rpe_norm=rpe_norm)
+    return caches
+
+
+def evaluate_on_test_caches(
+    model: PiGnnGritV10,
+    caches: dict[str, GraphTopologyCache],
 ) -> dict[str, dict[str, float]]:
     rows: dict[str, dict[str, float]] = {}
-    for label, split_name, topo, cond in TEST_CATEGORIES:
-        print(f"\n=== test {label} ({split_name}/{topo}/{cond}) ===", flush=True)
-        split = load_test_category(data_root, split_name, topo, cond, label.replace("-", "_"))
-        cache = GraphTopologyCache(split, device, rpe_norm=rpe_norm)
+    for label, cache in caches.items():
+        print(f"\n=== test {label} ===", flush=True)
         stats = split_pbl_report(model, cache)
         err = state_error_report(model, cache)
-        rows[label] = {**stats, **err, "n_scenarios": float(split.count)}
+        rows[label] = {**stats, **err, "n_scenarios": float(cache.split.count)}
         print(format_pbl_report(stats, prefix=f"PI-GNN–GRIT {label}"), flush=True)
         print(
-            f"  scenarios={split.count}  "
+            f"  scenarios={cache.split.count}  "
             f"|dV|={err['dV']:.4g} |dθ|={err['dtheta']:.4g} "
             f"|dQ_pv|={err['dQ_pv']:.4g} |dP_s|={err['dP_slack']:.4g} |dQ_s|={err['dQ_slack']:.4g}",
             flush=True,
@@ -216,7 +227,26 @@ def evaluate_test_categories(
     return rows
 
 
+def _print_code_rev() -> None:
+    """So Colab logs show whether the blocked-GRIT commit is actually loaded."""
+    try:
+        import subprocess as _sp
+        from pathlib import Path as _P
+
+        root = _P(__file__).resolve().parents[1]
+        rev = _sp.check_output(
+            ["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+            text=True,
+            stderr=_sp.DEVNULL,
+        ).strip()
+        print(f"[piggn] code rev={rev}  layers={_P(__file__).resolve().parent / 'layers.py'}", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[piggn] code rev unknown ({exc})", flush=True)
+
+
 def main() -> None:
+    print("[piggn] train_pfdelta_task11 starting…", flush=True)
+    _print_code_rev()
     p = argparse.ArgumentParser(description="PI-GNN–GRIT v1.0 on PFΔ Task 1.1 case57")
     p.add_argument("--epochs", type=int, default=None)
     p.add_argument("--lr", type=float, default=DEFAULT_LR)
@@ -282,9 +312,11 @@ def main() -> None:
             flush=True,
         )
 
+    print("[piggn] resolving PFDelta data root (imports train_tpgt_task11)…", flush=True)
     data_root = resolve_data_root()
     print(f"PFDelta data: {data_root}", flush=True)
 
+    print("[piggn] loading train/valid splits…", flush=True)
     train_split = load_train_split(data_root, fraction)
     val_split = load_valid_split(data_root, fraction)
     print(
@@ -305,10 +337,10 @@ def main() -> None:
     train_cache = GraphTopologyCache(train_split, device, rpe_norm=rpe_norm)
     val_cache = GraphTopologyCache(val_split, device, rpe_norm=rpe_norm)
 
-    all_test_reports: dict[str, dict[str, dict[str, float]]] = {}
+    models: dict[int, PiGnnGritV10] = {}
     for seed in seeds:
         print(f"\n=== training seed {seed} ===", flush=True)
-        model = train_one_seed(
+        models[seed] = train_one_seed(
             seed=seed,
             train_cache=train_cache,
             val_cache=val_cache,
@@ -322,7 +354,13 @@ def main() -> None:
             scales=scales,
             rpe_norm=rpe_norm,
         )
-        all_test_reports[str(seed)] = evaluate_test_categories(model, data_root, device, rpe_norm)
+
+    print("\n=== loading test splits once (full N/N-1/N-2; not cut by DATA_FRACTION) ===", flush=True)
+    test_caches = load_test_caches(data_root, device, rpe_norm)
+    all_test_reports: dict[str, dict[str, dict[str, float]]] = {}
+    for seed, model in models.items():
+        print(f"\n=== evaluating seed {seed} on test ===", flush=True)
+        all_test_reports[str(seed)] = evaluate_on_test_caches(model, test_caches)
 
     meta = {
         "experiment": "PFDelta Task 1.1 IEEE 57 feasible-only",
