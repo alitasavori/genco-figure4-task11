@@ -98,6 +98,7 @@ def _save_checkpoint(
     epochs: int,
     rpe_norm: RpeNormStats | None,
     val_pbl: float | None = None,
+    optimizer: torch.optim.Optimizer | None = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -110,8 +111,64 @@ def _save_checkpoint(
     }
     if val_pbl is not None:
         payload["val_pbl_mean"] = float(val_pbl)
+    if optimizer is not None:
+        payload["optimizer"] = optimizer.state_dict()
     torch.save(payload, path)
     print(f"wrote {path}", flush=True)
+
+
+def _try_resume(
+    *,
+    seed_dir: Path,
+    model: PiGnnGritV10,
+    opt: torch.optim.Optimizer,
+    device: torch.device,
+    epochs: int,
+) -> tuple[int, list[dict[str, float]]]:
+    """Load ``last.pt`` if present. Returns (start_epoch, pbl_history)."""
+    last_path = seed_dir / "last.pt"
+    hist_path = seed_dir / "pbl_history.json"
+    pbl_history: list[dict[str, float]] = []
+    if hist_path.is_file():
+        try:
+            raw = json.loads(hist_path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                pbl_history = [dict(x) for x in raw if isinstance(x, dict)]
+        except (OSError, json.JSONDecodeError, TypeError):
+            pbl_history = []
+    if not last_path.is_file():
+        return 1, pbl_history
+    try:
+        payload = torch.load(last_path, map_location=device, weights_only=False)
+    except TypeError:
+        payload = torch.load(last_path, map_location=device)
+    except Exception as exc:  # noqa: BLE001 — corrupt ckpt → train from scratch
+        print(f"[piggn] resume skipped ({last_path.name}): {exc}", flush=True)
+        return 1, pbl_history
+    if not isinstance(payload, dict) or "model" not in payload:
+        print(f"[piggn] resume skipped: {last_path} missing model weights", flush=True)
+        return 1, pbl_history
+    model.load_state_dict(payload["model"])
+    if "optimizer" in payload:
+        try:
+            opt.load_state_dict(payload["optimizer"])
+        except Exception as exc:  # noqa: BLE001
+            print(f"[piggn] optimizer state ignored ({exc}); fresh AdamW", flush=True)
+    done = int(payload.get("epoch", 0))
+    start = done + 1
+    if start > epochs:
+        print(
+            f"[piggn] seed already finished through epoch {done}/{epochs} ({last_path})",
+            flush=True,
+        )
+        return start, pbl_history
+    val_note = payload.get("val_pbl_mean")
+    val_s = f"  val_pbl={float(val_note):.6g}" if val_note is not None else ""
+    print(
+        f"[piggn] resumed from {last_path.name} (epoch {done}{val_s}) → next epoch {start}",
+        flush=True,
+    )
+    return start, pbl_history
 
 
 def train_one_seed(
@@ -143,7 +200,9 @@ def train_one_seed(
     fig_dir = out_dir / "results"
     fig_dir.mkdir(parents=True, exist_ok=True)
     n_steps_est = max(1, (n_train + batch_size - 1) // batch_size)
-    pbl_history: list[dict[str, float]] = []
+    start_epoch, pbl_history = _try_resume(
+        seed_dir=seed_dir, model=model, opt=opt, device=device, epochs=epochs
+    )
     last_test: dict[str, dict[str, float]] = {}
     print(f"[piggn] checkpoints → {seed_dir.resolve()}", flush=True)
     print(f"[piggn] figures     → {fig_dir.resolve()}", flush=True)
@@ -155,7 +214,20 @@ def train_one_seed(
 
     import time as _time
 
-    for epoch in range(1, epochs + 1):
+    if start_epoch > epochs:
+        _save_checkpoint(
+            path=out_dir / f"seed_{seed}_last.pt",
+            model=model,
+            cfg=cfg,
+            seed=seed,
+            epoch=epochs,
+            epochs=epochs,
+            rpe_norm=rpe_norm,
+            optimizer=opt,
+        )
+        return model, last_test
+
+    for epoch in range(start_epoch, epochs + 1):
         t_ep = _time.perf_counter()
         last_progress = t_ep
         np.random.shuffle(order)
@@ -256,6 +328,7 @@ def train_one_seed(
                 epochs=epochs,
                 rpe_norm=rpe_norm,
                 val_pbl=val_mean,
+                optimizer=opt,
             )
             _save_checkpoint(
                 path=seed_dir / "last.pt",
@@ -266,6 +339,7 @@ def train_one_seed(
                 epochs=epochs,
                 rpe_norm=rpe_norm,
                 val_pbl=val_mean,
+                optimizer=opt,
             )
             pbl_history.append(
                 {
@@ -312,6 +386,7 @@ def train_one_seed(
         epoch=epochs,
         epochs=epochs,
         rpe_norm=rpe_norm,
+        optimizer=opt,
     )
     return model, last_test
 
