@@ -5,10 +5,12 @@ Reports:
   2. Initial-state (x0) PBL before the network
   3. Supervised components + unnormalized prediction errors
   4. Supervised vs physics gradient norms and cosine similarity
+  4c. Physics autograd vs finite-difference (dL_phys/dXhat, dL_phys/dTheta)
   5. Micro-batch accumulation vs full-batch gradient check
   6. Single-scenario overfitting (sup-only / phys-only / combined)
   7. Per-type (PQ/PV/Slack) PBL and worst buses
   8. Checkpoint / run_config compatibility
+  9. Average-solution / variability (gamma, Pearson corr across operating points)
 
 Uses the same ``metrics.nodal_power_residual`` / ``pbl_per_bus`` path as reported
 ``val_PBL`` / test PBL. Model selection guidance: prefer **validation** PBL.
@@ -25,6 +27,13 @@ from typing import Any
 import numpy as np
 import torch
 
+from piggn_grit_v10.diag_physics_grads import (
+    matpower_case57_graph,
+    print_physics_grad_report,
+    print_variability_report,
+    run_physics_gradient_verification,
+    variability_diagnostic,
+)
 from piggn_grit_v10.graph import TYPE_PQ, TYPE_PV, TYPE_SLACK
 from piggn_grit_v10.losses import (
     angle_wrap_error,
@@ -761,6 +770,29 @@ def run_diagnostics(
     print(json.dumps(consistency, indent=2), flush=True)
     results["train_eval_physics_consistency"] = consistency
 
+    # ---- 4c: physics autograd vs finite-difference (state + params) ----
+    # Prefer a MATPOWER case57 graph so this runs even if PFΔ parquet is flaky;
+    # also re-check on the first train scenario when available.
+    print("\n=== (4c) Physics gradient FD verification (A) ===", flush=True)
+    phys_grad_reports: dict[str, Any] = {}
+    try:
+        mpc_graph = matpower_case57_graph(device=device_t)
+        print("  -- MATPOWER case57 (solved) --", flush=True)
+        phys_grad_reports["matpower_case57"] = run_physics_gradient_verification(model, mpc_graph)
+        print_physics_grad_report(phys_grad_reports["matpower_case57"])
+    except Exception as exc:  # noqa: BLE001
+        phys_grad_reports["matpower_case57"] = {"error": str(exc), "overall_pass": False}
+        print(f"  MATPOWER case57 FD check failed: {exc}", flush=True)
+    try:
+        g_train0 = train_cache.graph_at(0)
+        print("  -- train scenario 0 --", flush=True)
+        phys_grad_reports["train_scenario_0"] = run_physics_gradient_verification(model, g_train0)
+        print_physics_grad_report(phys_grad_reports["train_scenario_0"])
+    except Exception as exc:  # noqa: BLE001
+        phys_grad_reports["train_scenario_0"] = {"error": str(exc), "overall_pass": False}
+        print(f"  train scenario-0 FD check failed: {exc}", flush=True)
+    results["physics_gradient_fd"] = phys_grad_reports
+
     # ---- 4 + 5: gradients + accumulation ----
     print("\n=== (4)+(5) Gradient norms / cosine / micro-batch check (train batch) ===", flush=True)
     grads = gradient_diagnostics(
@@ -774,6 +806,18 @@ def run_diagnostics(
     )
     print(json.dumps(grads, indent=2), flush=True)
     results["gradients"] = grads
+
+    # ---- 9: average-solution / variability across operating points ----
+    print("\n=== (9) Average-solution / variability (gamma, corr) on valid_N ===", flush=True)
+    try:
+        var_report = variability_diagnostic(
+            model, val_cache, eval_batch=eval_batch, max_scenarios=max_eval
+        )
+        print_variability_report(var_report)
+        results["variability_valid"] = var_report
+    except Exception as exc:  # noqa: BLE001
+        print(f"  variability diagnostic failed / skipped: {exc}", flush=True)
+        results["variability_valid"] = {"skipped": True, "reason": str(exc)}
 
     # ---- 6: single-scenario overfit ----
     if not skip_overfit:
