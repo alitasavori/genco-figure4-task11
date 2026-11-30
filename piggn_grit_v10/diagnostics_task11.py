@@ -30,6 +30,7 @@ from piggn_grit_v10.losses import (
     angle_wrap_error,
     power_physics_loss,
     power_physics_pbl,
+    power_residuals as train_power_residuals,
     supervised_loss_components,
 )
 from piggn_grit_v10.metrics import nodal_power_residual, pbl_per_bus
@@ -304,17 +305,22 @@ def gradient_diagnostics(
     # Separate grads w.r.t. mean L_sup and mean L_phys on the same batch (one forward).
     model.zero_grad(set_to_none=True)
     l_sup_f, l_phys_f, l_pbl_f, parts = forward_loss(x0, target)
-    g_sup = _flat_grads(params, torch.autograd.grad(l_sup_f, params, retain_graph=True, allow_unused=True))
-    g_phys = _flat_grads(params, torch.autograd.grad(l_phys_f, params, allow_unused=True))
+    g_sup = _flat_grads(
+        params, torch.autograd.grad(l_sup_f, params, retain_graph=True, allow_unused=True)
+    )
+    g_phys = _flat_grads(
+        params, torch.autograd.grad(l_phys_f, params, retain_graph=True, allow_unused=True)
+    )
     cos = float(
         torch.nn.functional.cosine_similarity(g_sup.unsqueeze(0), g_phys.unsqueeze(0)).item()
     )
-    # Combined analytic: g_sup + λ g_phys should match full-batch combined grad.
+    # Combined analytic: g_sup + lambda g_phys should match full-batch combined grad.
     g_analytic = g_sup + float(lambda_physics) * g_phys
 
-    # Full-batch single backward of the same weighted objective (no micro-split).
+    # Fresh forward for full-batch backward (avoids freed-graph errors after autograd.grad).
     model.zero_grad(set_to_none=True)
-    (l_sup_f + lambda_physics * l_phys_f).backward()
+    l_sup_b, l_phys_b, _, _ = forward_loss(x0, target)
+    (l_sup_b + lambda_physics * l_phys_b).backward()
     g_full = torch.cat(
         [(p.grad.detach().reshape(-1) if p.grad is not None else p.new_zeros(p.numel())) for p in params]
     )
@@ -424,6 +430,27 @@ def single_scenario_overfit(
     return out
 
 
+def _candidate_ckpt_dirs(out_dir: Path, fraction: float) -> list[Path]:
+    """Prefer fraction-tagged out_dir; also try legacy untagged folder from early Colab runs."""
+    tagged = default_out_dir(fraction)
+    legacy = Path("results/piggn_grit_v10_case57_pfdelta")
+    ordered = [Path(out_dir), tagged, legacy]
+    uniq: list[Path] = []
+    for path in ordered:
+        rp = path.resolve() if path.exists() else path
+        if rp not in uniq:
+            uniq.append(rp)
+    return uniq
+
+
+def resolve_checkpoint_path(out_dir: Path, *, fraction: float, seed: int = 0) -> Path | None:
+    for root in _candidate_ckpt_dirs(out_dir, fraction):
+        last = root / f"seed_{seed}" / "last.pt"
+        if last.is_file():
+            return last
+    return None
+
+
 def checkpoint_compatibility(
     out_dir: Path,
     *,
@@ -456,12 +483,16 @@ def checkpoint_compatibility(
         report["run_config_compatible"] = None
         report["run_config_note"] = "no run_config.json (older run folder)"
 
-    last = out_dir / f"seed_{seed}" / "last.pt"
-    report["last_pt"] = str(last)
-    report["last_pt_exists"] = last.is_file()
-    if not last.is_file():
+    last = resolve_checkpoint_path(out_dir, fraction=fraction, seed=seed)
+    report["searched_dirs"] = [str(p) for p in _candidate_ckpt_dirs(out_dir, fraction)]
+    report["last_pt"] = str(last) if last is not None else None
+    report["last_pt_exists"] = last is not None and last.is_file()
+    if last is None:
         report["load_ok"] = False
-        report["load_error"] = "missing last.pt"
+        report["load_error"] = (
+            "missing last.pt (checked fraction-tagged out_dir and legacy "
+            "results/piggn_grit_v10_case57_pfdelta/seed_*/)"
+        )
         return report
     try:
         payload = torch.load(last, map_location=device, weights_only=False)
@@ -478,10 +509,80 @@ def checkpoint_compatibility(
         report["missing_keys"] = list(missing)
         report["unexpected_keys"] = list(unexpected)
         report["strict_compatible"] = (len(missing) == 0 and len(unexpected) == 0)
+        report["loaded_from"] = str(last.resolve())
     except Exception as exc:  # noqa: BLE001
         report["load_ok"] = False
         report["load_error"] = str(exc)
     return report
+
+
+@torch.no_grad()
+def train_eval_physics_consistency(
+    model: PiGnnGritV10,
+    cache: GraphTopologyCache,
+    *,
+    scenario_index: int = 0,
+) -> dict[str, Any]:
+    """Identical frozen prediction: training L_phys vs eval mean(PBL_i^2); pred vs x0."""
+    model.eval()
+    g = cache.graph_at(scenario_index)
+    pred = model(g)
+    # Training implementations (float residual path in losses.py).
+    l_phys_train = float(power_physics_loss(pred, g.ybus))
+    l_pbl_train = float(power_physics_pbl(pred, g.ybus))
+    r_train = train_power_residuals(pred, g.ybus)
+    pbl_train = torch.sqrt(r_train[..., 0].pow(2) + r_train[..., 1].pow(2))
+    # Evaluation / reported PBL path (metrics.py, float64 residual).
+    r_eval = nodal_power_residual(pred, g.ybus)
+    pbl_eval = pbl_per_bus(r_eval)
+    l_phys_eval = float(pbl_eval.pow(2).mean())
+    l_pbl_eval = float(pbl_eval.mean())
+    # Same formulas on x0 and target.
+    l_phys_x0 = float(power_physics_loss(g.x0, g.ybus))
+    l_pbl_x0 = float(power_physics_pbl(g.x0, g.ybus))
+    l_pbl_x0_eval = float(pbl_per_bus(nodal_power_residual(g.x0, g.ybus)).mean())
+    l_pbl_tgt_eval = float(pbl_per_bus(nodal_power_residual(g.target, g.ybus)).mean())
+    delta = (pred - g.x0).abs()
+    return {
+        "scenario_index": scenario_index,
+        "pred_vs_x0": {
+            "mae_all": float(delta.mean()),
+            "mae_P": float(delta[..., 0].mean()),
+            "mae_Q": float(delta[..., 1].mean()),
+            "mae_V": float(delta[..., 2].mean()),
+            "mae_theta": float(delta[..., 3].mean()),
+            "max_abs": float(delta.max()),
+            "frac_changed_gt_1e-6": float((delta > 1e-6).float().mean()),
+        },
+        "on_prediction": {
+            "L_phys_training_mse": l_phys_train,
+            "L_phys_eval_mean_pbl_sq": l_phys_eval,
+            "abs_diff_L_phys": abs(l_phys_train - l_phys_eval),
+            "rel_diff_L_phys": abs(l_phys_train - l_phys_eval) / max(abs(l_phys_eval), 1e-12),
+            "train_PBL_mean_L2": l_pbl_train,
+            "eval_PBL_mean_L2": l_pbl_eval,
+            "abs_diff_PBL": abs(l_pbl_train - l_pbl_eval),
+            "pass_L_phys_match": abs(l_phys_train - l_phys_eval) / max(abs(l_phys_eval), 1e-12) < 1e-4,
+            "pass_PBL_match": abs(l_pbl_train - l_pbl_eval) / max(abs(l_pbl_eval), 1e-12) < 1e-4,
+            "pbl_var_implied": float(pbl_eval.pow(2).mean() - pbl_eval.mean().pow(2)),
+            "train_residual_path": "losses.power_residuals (complex64)",
+            "eval_residual_path": "metrics.nodal_power_residual (complex128)",
+        },
+        "on_x0": {
+            "L_phys_training_mse": l_phys_x0,
+            "train_PBL_mean_L2": l_pbl_x0,
+            "eval_PBL_mean_L2": l_pbl_x0_eval,
+        },
+        "on_target": {"eval_PBL_mean_L2": l_pbl_tgt_eval},
+        "suspicion_checks": {
+            "pred_pbl_near_x0_pbl": abs(l_pbl_eval - l_pbl_x0_eval) < 0.05,
+            "pred_almost_equals_x0": float(delta.mean()) < 1e-4,
+            "note": (
+                "If pred PBL ~= x0 PBL while pred!=x0, physics improved little. "
+                "If pred almost equals x0, decode/forward is not changing the state."
+            ),
+        },
+    }
 
 
 def _print_pbl_block(title: str, stats: dict[str, float]) -> None:
@@ -519,10 +620,10 @@ def run_diagnostics(
     print("[piggn-diag] starting…", flush=True)
     print(
         f"[piggn-diag] fraction={fraction} device={device_t} "
-        f"batch={batch_size} micro={micro_batch} λ_phys={lambda_physics}",
+        f"batch={batch_size} micro={micro_batch} lambda_phys={lambda_physics}",
         flush=True,
     )
-    print(f"[piggn-diag] out → {out_dir.resolve()}", flush=True)
+    print(f"[piggn-diag] out -> {out_dir.resolve()}", flush=True)
 
     data_root = resolve_data_root()
     train_split = load_train_split(data_root, fraction)
@@ -570,8 +671,14 @@ def run_diagnostics(
         _print_pbl_block(f"  {name}  GT ", gt)
         _print_pbl_block(f"  {name}  x0 ", x0s)
     results["gt_and_x0_pbl"] = gt_x0
+    train_x0 = gt_x0.get("train_N", {}).get("x0_init", {})
+    print(
+        f"[piggn-diag] NOTE: train_N x0 PBL mean={train_x0.get('pbl_mean', float('nan')):.6g} "
+        f"(logged train_PBL often stagnates near ~0.76 — compare to this)",
+        flush=True,
+    )
 
-    # Load model (checkpoint if present, else random — still useful for grad/accum/overfit).
+    # Load model (checkpoint if present, else random - still useful for grad/accum/overfit).
     model = PiGnnGritV10(PiGnnGritConfig()).to(device_t)
     ckpt_info = checkpoint_compatibility(
         out_dir,
@@ -585,20 +692,24 @@ def run_diagnostics(
     print("\n=== (8) Checkpoint compatibility ===", flush=True)
     print(json.dumps(ckpt_info, indent=2), flush=True)
     results["checkpoint"] = ckpt_info
-    if ckpt_info.get("load_ok"):
-        last_path = out_dir / f"seed_{seed}" / "last.pt"
+    if ckpt_info.get("load_ok") and ckpt_info.get("last_pt"):
+        last_path = Path(ckpt_info["last_pt"])
         try:
             payload = torch.load(last_path, map_location=device_t, weights_only=False)
         except TypeError:
             payload = torch.load(last_path, map_location=device_t)
         model.load_state_dict(payload["model"])
         print(
-            f"[piggn-diag] loaded seed_{seed}/last.pt epoch={payload.get('epoch')} "
+            f"[piggn-diag] loaded {last_path} epoch={payload.get('epoch')} "
             f"val_pbl={payload.get('val_pbl_mean')}",
             flush=True,
         )
     else:
-        print("[piggn-diag] no compatible checkpoint — using freshly initialized weights", flush=True)
+        print(
+            "[piggn-diag] no compatible checkpoint - using freshly initialized weights "
+            "(pred metrics will NOT match your trained epoch-21 run)",
+            flush=True,
+        )
 
     # ---- 3: supervised + raw errors on validation (selection split) ----
     print("\n=== (3) Supervised losses + unnormalized errors (valid_N) ===", flush=True)
@@ -643,6 +754,12 @@ def run_diagnostics(
     for tname, st in gt_by_type.items():
         _print_pbl_block(f"  GT {tname:5s}", st)
     results["gt_pbl_by_type_valid"] = gt_by_type
+
+    # ---- 4b: train vs eval physics on identical frozen prediction ----
+    print("\n=== (4b) Train-vs-eval physics consistency (frozen prediction) ===", flush=True)
+    consistency = train_eval_physics_consistency(model, train_cache, scenario_index=0)
+    print(json.dumps(consistency, indent=2), flush=True)
+    results["train_eval_physics_consistency"] = consistency
 
     # ---- 4 + 5: gradients + accumulation ----
     print("\n=== (4)+(5) Gradient norms / cosine / micro-batch check (train batch) ===", flush=True)
