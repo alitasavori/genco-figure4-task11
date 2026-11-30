@@ -22,7 +22,13 @@ from piggn_grit_v10 import (  # noqa: E402
     supervised_loss,
     supervised_loss_components,
 )
-from piggn_grit_v10.graph import TYPE_PQ, TYPE_PV, TYPE_SLACK, initialize_physical_state  # noqa: E402
+from piggn_grit_v10.graph import (  # noqa: E402
+    TYPE_PQ,
+    TYPE_PV,
+    TYPE_SLACK,
+    PowerFlowGraph,
+    initialize_physical_state,
+)
 
 
 @pytest.fixture(scope="module")
@@ -40,6 +46,39 @@ def test_forward_shape(case57_graph):
     out = model(case57_graph)
     assert out.shape == (57, 4)
     assert torch.isfinite(out).all()
+
+
+def test_forward_batch_matches_single(case57_graph):
+    model = PiGnnGritV10()
+    model.eval()
+    g = case57_graph
+    x0 = torch.stack([g.x0, g.x0 * 0.99 + 0.01], dim=0)
+    with torch.no_grad():
+        batched = model.forward_batch(
+            x0=x0,
+            types=g.types,
+            edge_attr=g.edge_attr,
+            edge_index=g.edge_index,
+            spectral_rpe=g.spectral_rpe,
+            island_mask=g.island_mask,
+            ground_index=g.ground_index,
+            num_buses=g.num_buses,
+        )
+        g0 = PowerFlowGraph(
+            num_buses=g.num_buses,
+            types=g.types,
+            x0=x0[0],
+            target=g.target,
+            edge_index=g.edge_index,
+            edge_attr=g.edge_attr,
+            ybus=g.ybus,
+            spectral_rpe=g.spectral_rpe,
+            island_mask=g.island_mask,
+            ground_index=g.ground_index,
+        )
+        single = model(g0)
+    assert batched.shape == (2, 57, 4)
+    assert torch.allclose(batched[0], single, atol=1e-5, rtol=1e-4)
 
 
 def test_rpe_moore_penrose(case57_graph):

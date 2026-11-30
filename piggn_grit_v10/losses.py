@@ -18,11 +18,20 @@ def supervised_loss_components(
     types: torch.Tensor,
     scales: dict[str, float] | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Per-type supervised MSE on the two unknowns each decoder predicts."""
+    """Per-type supervised MSE on the two unknowns each decoder predicts.
+
+    Accepts ``(N, 4)`` or same-topology batched ``(B, N, 4)``.
+    """
     scales = scales or {"P": 1.0, "Q": 1.0, "V": 1.0, "theta": 1.0}
     s_p, s_q, s_v, s_th = scales["P"], scales["Q"], scales["V"], scales["theta"]
     zero = x_hat.new_tensor(0.0)
     parts: dict[str, torch.Tensor] = {}
+    if x_hat.dim() == 3:
+        # Flatten batch×bus for type masks (types are shared across the batch).
+        b, n, _ = x_hat.shape
+        x_hat = x_hat.reshape(b * n, 4)
+        x_star = x_star.reshape(b * n, 4)
+        types = types.unsqueeze(0).expand(b, n).reshape(b * n)
     pq = types == TYPE_PQ
     pv = types == TYPE_PV
     slack = types == TYPE_SLACK
@@ -58,11 +67,20 @@ def supervised_loss(
 
 
 def power_physics_loss(x_hat: torch.Tensor, ybus: torch.Tensor) -> torch.Tensor:
-    """Mean squared power residual at every bus (§11.3)."""
-    v = torch.polar(x_hat[:, 2], x_hat[:, 3]).to(torch.complex64)
+    """Mean squared power residual at every bus (§11.3).
+
+    ``x_hat`` is ``(N, 4)`` or ``(B, N, 4)``; ``ybus`` is ``(N, N)``.
+    """
     y = ybus.to(torch.complex64)
-    i_calc = y @ v
-    s_calc = v * i_calc.conj()
-    s_hat = torch.complex(x_hat[:, 0], x_hat[:, 1])
+    if x_hat.dim() == 2:
+        v = torch.polar(x_hat[:, 2], x_hat[:, 3]).to(torch.complex64)
+        i_calc = y @ v
+        s_calc = v * i_calc.conj()
+        s_hat = torch.complex(x_hat[:, 0], x_hat[:, 1])
+    else:
+        v = torch.polar(x_hat[..., 2], x_hat[..., 3]).to(torch.complex64)
+        i_calc = torch.einsum("nm,bn->bn", y, v)
+        s_calc = v * i_calc.conj()
+        s_hat = torch.complex(x_hat[..., 0], x_hat[..., 1])
     r = s_hat - s_calc
     return (r.real.pow(2) + r.imag.pow(2)).mean()

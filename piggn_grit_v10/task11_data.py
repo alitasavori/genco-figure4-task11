@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Iterator
 
 import numpy as np
 import torch
@@ -30,6 +32,7 @@ CASE_NAME = "case57"
 DEFAULT_EPOCHS = 100
 DEFAULT_SEEDS = (0, 1, 2)
 DEFAULT_LR = 3e-4
+SPLIT_CACHE_VERSION = "piggn-split-1"
 TEST_CATEGORIES = (
     ("N", "test", "n", "feasible"),
     ("N-1", "test", "n-1", "feasible"),
@@ -89,6 +92,25 @@ def resolve_data_root() -> Path:
     return tpgt.ensure_dataset(work, drive, tpgt.TASKS["1.1"])
 
 
+def split_cache_dir() -> Path:
+    """Prefer Colab local SSD; else repo ``results/piggn_split_cache``."""
+    override = os.environ.get("PIGGN_SPLIT_CACHE", "").strip()
+    if override:
+        path = Path(override)
+    elif Path("/content").is_dir():
+        path = Path("/content/piggn_case57_split_cache")
+    else:
+        path = Path.cwd() / "results" / "piggn_split_cache"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _cache_key(raw: Path, name: str, cap: int) -> str:
+    bus = raw / "bus_data.parquet"
+    stamp = f"{SPLIT_CACHE_VERSION}|{raw.resolve()}|{name}|{cap}|{bus.stat().st_size}|{int(bus.stat().st_mtime)}"
+    return hashlib.sha1(stamp.encode("utf-8")).hexdigest()[:20]
+
+
 def load_folder_split(
     data_root: Path,
     split: str,
@@ -103,7 +125,29 @@ def load_folder_split(
     if not (raw / "bus_data.parquet").is_file():
         raise FileNotFoundError(f"Missing PFΔ parquet at {raw}")
     cap = scenario_cap(raw, fraction)
-    return tpgt.read_split(raw, name, prefix_end=cap)
+    cache_path = split_cache_dir() / f"{name}_{cap}_{_cache_key(raw, name, cap)}.pt"
+    if cache_path.is_file():
+        print(f"[piggn] loading cached split {name} ({cap} scenarios) from {cache_path}", flush=True)
+        t0 = time.perf_counter()
+        try:
+            split_obj = torch.load(cache_path, map_location="cpu", weights_only=False)
+        except TypeError:
+            split_obj = torch.load(cache_path, map_location="cpu")
+        print(f"[piggn] cached {name} ready in {time.perf_counter() - t0:.1f}s", flush=True)
+        return split_obj
+    print(
+        f"[piggn] building split {name} from parquet ({cap} scenarios) — first time can take several minutes…",
+        flush=True,
+    )
+    t0 = time.perf_counter()
+    split_obj = tpgt.read_split(raw, name, prefix_end=cap)
+    torch.save(split_obj, cache_path)
+    print(
+        f"[piggn] built+cached {name}: {split_obj.count} scenarios, "
+        f"{len(split_obj.networks)} topologies in {time.perf_counter() - t0:.1f}s → {cache_path}",
+        flush=True,
+    )
+    return split_obj
 
 
 def load_train_split(data_root: Path, fraction: float):
@@ -179,6 +223,60 @@ class GraphTopologyCache:
         self.rpe_norm = rpe_norm
         self.dtype = dtype
         self._static: dict[int, _StaticTopology] = {}
+        self._x0: torch.Tensor | None = None
+        self._target: torch.Tensor | None = None
+        print(
+            f"[piggn] preparing scenario tensors for {split.count} cases "
+            f"({len(split.networks)} topologies)…",
+            flush=True,
+        )
+        t0 = time.perf_counter()
+        self._materialize_states()
+        print(f"[piggn] scenario tensors ready in {time.perf_counter() - t0:.1f}s", flush=True)
+
+    def _materialize_states(self) -> None:
+        """Precompute ``x0`` / ``target`` for all scenarios (CPU then device)."""
+        split = self.split
+        n_sc = int(split.count)
+        # Warm every topology once so RPE work is front-loaded with progress.
+        for nid, net in enumerate(split.networks):
+            if nid not in self._static:
+                if nid == 0 or (nid + 1) % 10 == 0 or nid + 1 == len(split.networks):
+                    print(
+                        f"[piggn]   topology RPE {nid + 1}/{len(split.networks)}",
+                        flush=True,
+                    )
+                self._static[nid] = self._build_static(net)
+        types0 = self._static[int(split.network_index[0].item())].types.cpu().numpy()
+        n_bus = len(types0)
+        x0 = np.zeros((n_sc, n_bus, 4), dtype=np.float32)
+        tgt = np.zeros((n_sc, n_bus, 4), dtype=np.float32)
+        for i in range(n_sc):
+            nid = int(split.network_index[i].item())
+            types = self._static[nid].types.cpu().numpy()
+            pd = split.demand_p[i].numpy()
+            qd = split.demand_q[i].numpy()
+            pg = split.supply_p[i].numpy()
+            qg_all = split.supply_q[i].numpy()
+            qg_spec = np.where(types == TYPE_PQ, qg_all, 0.0)
+            vm = split.voltage[i].numpy()
+            va = split.angle[i].numpy()
+            x0[i] = initialize_physical_state(types, pd, qd, pg, vm, va, qg_spec=qg_spec).astype(
+                np.float32
+            )
+            tgt[i, :, 0] = split.power_p[i].numpy()
+            tgt[i, :, 1] = split.power_q[i].numpy()
+            tgt[i, :, 2] = vm
+            tgt[i, :, 3] = va
+            if i == 0 or (i + 1) % 1000 == 0 or i + 1 == n_sc:
+                print(f"[piggn]   init states {i + 1}/{n_sc}", flush=True)
+        self._x0 = torch.tensor(x0, dtype=self.dtype, device=self.device)
+        self._target = torch.tensor(tgt, dtype=self.dtype, device=self.device)
+
+    def static_at(self, network_id: int) -> _StaticTopology:
+        if network_id not in self._static:
+            self._static[network_id] = self._build_static(self.split.networks[network_id])
+        return self._static[network_id]
 
     def _build_static(self, network: Network) -> _StaticTopology:
         """Build G, Y, R from the *same* Network (contingency-consistent)."""
@@ -225,31 +323,14 @@ class GraphTopologyCache:
         )
 
     def graph_at(self, index: int) -> PowerFlowGraph:
-        split = self.split
-        nid = int(split.network_index[index].item())
-        if nid not in self._static:
-            self._static[nid] = self._build_static(split.networks[nid])
-        static = self._static[nid]
-        pd = split.demand_p[index].cpu().numpy()
-        qd = split.demand_q[index].cpu().numpy()
-        pg = split.supply_p[index].cpu().numpy()
-        # supply_q is Qg from parquet; only PQ buses treat it as specified (PV uses 0).
-        qg_all = split.supply_q[index].cpu().numpy()
-        types = static.types.cpu().numpy()
-        qg_spec = np.where(types == TYPE_PQ, qg_all, 0.0)
-        vm = split.voltage[index].cpu().numpy()
-        va = split.angle[index].cpu().numpy()
-        x0 = initialize_physical_state(types, pd, qd, pg, vm, va, qg_spec=qg_spec)
-        target = np.zeros_like(x0)
-        target[:, 0] = split.power_p[index].cpu().numpy()
-        target[:, 1] = split.power_q[index].cpu().numpy()
-        target[:, 2] = vm
-        target[:, 3] = va
+        nid = int(self.split.network_index[index].item())
+        static = self.static_at(nid)
+        assert self._x0 is not None and self._target is not None
         return PowerFlowGraph(
             num_buses=static.num_buses,
             types=static.types,
-            x0=torch.tensor(x0, dtype=self.dtype, device=self.device),
-            target=torch.tensor(target, dtype=self.dtype, device=self.device),
+            x0=self._x0[index],
+            target=self._target[index],
             edge_index=static.edge_index,
             edge_attr=static.edge_attr,
             ybus=static.ybus,
@@ -257,6 +338,33 @@ class GraphTopologyCache:
             island_mask=static.island_mask,
             ground_index=static.ground_index,
         )
+
+    def batch_tensors(self, indices: np.ndarray | list[int]) -> tuple[_StaticTopology, torch.Tensor, torch.Tensor]:
+        """Stack same-topology scenarios; raises if network ids differ."""
+        idx = np.asarray(indices, dtype=np.int64)
+        nids = self.split.network_index[idx].cpu().numpy()
+        if not np.all(nids == nids[0]):
+            raise ValueError("batch_tensors requires a single topology")
+        static = self.static_at(int(nids[0]))
+        assert self._x0 is not None and self._target is not None
+        return static, self._x0[idx], self._target[idx]
+
+    def iter_same_topo_batches(
+        self, order: np.ndarray, batch_size: int
+    ) -> Iterator[tuple[_StaticTopology, torch.Tensor, torch.Tensor]]:
+        """Yield ``(static, x0, target)`` batches that share one topology."""
+        batch_size = max(1, int(batch_size))
+        net = self.split.network_index.cpu().numpy()
+        # Group shuffled indices by topology, then chunk.
+        by_topo: dict[int, list[int]] = {}
+        for i in order:
+            by_topo.setdefault(int(net[int(i)]), []).append(int(i))
+        for nid, idxs in by_topo.items():
+            static = self.static_at(nid)
+            assert self._x0 is not None and self._target is not None
+            for start in range(0, len(idxs), batch_size):
+                chunk = idxs[start : start + batch_size]
+                yield static, self._x0[chunk], self._target[chunk]
 
 
 def mean_pbl_on_split(
@@ -280,20 +388,30 @@ def mean_pbl_on_split(
     return total / max(n, 1)
 
 
-def split_pbl_report(model, cache: GraphTopologyCache) -> dict[str, float]:
+def split_pbl_report(model, cache: GraphTopologyCache, *, eval_batch: int = 64) -> dict[str, float]:
     """Mean / max / p95 PBL — mean matches TPGT; max/p95 pool all bus residuals."""
     from piggn_grit_v10.metrics import nodal_power_residual, pbl_per_bus
 
     model.eval()
     scenario_means: list[float] = []
     bus_chunks: list[np.ndarray] = []
+    order = np.arange(cache.split.count)
     with torch.no_grad():
-        for i in range(cache.split.count):
-            g = cache.graph_at(i)
-            pred = model(g)
-            per_bus = pbl_per_bus(nodal_power_residual(pred, g.ybus))
-            scenario_means.append(float(per_bus.mean()))
-            bus_chunks.append(per_bus.cpu().numpy())
+        for static, x0, _target in cache.iter_same_topo_batches(order, eval_batch):
+            pred = model.forward_batch(
+                x0=x0,
+                types=static.types,
+                edge_attr=static.edge_attr,
+                edge_index=static.edge_index,
+                spectral_rpe=static.spectral_rpe,
+                island_mask=static.island_mask,
+                ground_index=static.ground_index,
+                num_buses=static.num_buses,
+            )
+            residual = nodal_power_residual(pred, static.ybus)
+            per_bus = pbl_per_bus(residual)
+            scenario_means.extend(per_bus.mean(dim=-1).tolist())
+            bus_chunks.append(per_bus.reshape(-1).cpu().numpy())
     model.train()
     flat = np.concatenate(bus_chunks) if bus_chunks else np.array([], dtype=np.float64)
     return {

@@ -110,25 +110,34 @@ def train_one_seed(
         running = 0.0
         sum_pq = sum_pv = sum_sl = sum_phys = 0.0
         n_steps = 0
-        for start in range(0, n_train, batch_size):
-            batch_idx = order[start : start + batch_size]
+        n_seen = 0
+        for static, x0, target in train_cache.iter_same_topo_batches(order, batch_size):
             opt.zero_grad(set_to_none=True)
-            batch_loss = 0.0
-            for idx in batch_idx:
-                g = train_cache.graph_at(int(idx))
-                pred = model(g)
-                parts = supervised_loss_components(pred, g.target, g.types, scales)
-                l_phys = power_physics_loss(pred, g.ybus)
-                loss = parts["sup"] + lambda_physics * l_phys
-                (loss / len(batch_idx)).backward()
-                batch_loss += loss.detach().item()
-                sum_pq += float(parts["PQ"])
-                sum_pv += float(parts["PV"])
-                sum_sl += float(parts["Slack"])
-                sum_phys += float(l_phys)
-                n_steps += 1
+            pred = model.forward_batch(
+                x0=x0,
+                types=static.types,
+                edge_attr=static.edge_attr,
+                edge_index=static.edge_index,
+                spectral_rpe=static.spectral_rpe,
+                island_mask=static.island_mask,
+                ground_index=static.ground_index,
+                num_buses=static.num_buses,
+            )
+            parts = supervised_loss_components(pred, target, static.types, scales)
+            l_phys = power_physics_loss(pred, static.ybus)
+            loss = parts["sup"] + lambda_physics * l_phys
+            loss.backward()
             opt.step()
-            running += batch_loss
+            bs = int(x0.shape[0])
+            running += float(loss.detach()) * bs
+            sum_pq += float(parts["PQ"])
+            sum_pv += float(parts["PV"])
+            sum_sl += float(parts["Slack"])
+            sum_phys += float(l_phys)
+            n_steps += 1
+            n_seen += bs
+        if n_seen != n_train:
+            raise RuntimeError(f"epoch covered {n_seen} != {n_train} train scenarios")
 
         if epoch == 1 or epoch % 10 == 0 or epoch == epochs:
             mean_loss = running / max(n_train, 1)

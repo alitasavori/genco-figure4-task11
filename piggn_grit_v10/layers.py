@@ -1,4 +1,7 @@
-"""MPNN and type-pair GRIT composite blocks (Version 1.0)."""
+"""MPNN and type-pair GRIT composite blocks (Version 1.0).
+
+Supports single-graph ``(N, d)`` and same-topology batched ``(B, N, d)`` tensors.
+"""
 
 from __future__ import annotations
 
@@ -36,18 +39,24 @@ class OneHopMpnn(nn.Module):
         self.upd = MlpGelu(2 * d, d, hidden=d, layers=3)
 
     def forward(self, h: torch.Tensor, edge_index: torch.Tensor, z_edge: torch.Tensor) -> torch.Tensor:
-        """``h`` (N+1, d); ground row is unchanged after the update."""
-        n_total = h.shape[0]
+        """``h`` is ``(N+1, d)`` or ``(B, N+1, d)``; ground row is unchanged."""
+        squeeze = h.dim() == 2
+        if squeeze:
+            h = h.unsqueeze(0)
+        batch, n_total, _ = h.shape
         ground = n_total - 1
         if edge_index.numel() == 0:
-            return h
+            return h.squeeze(0) if squeeze else h
         recv, send = edge_index[0], edge_index[1]
-        m = self.msg(torch.cat([h[recv], h[send], z_edge], dim=-1))
+        z = z_edge.unsqueeze(0).expand(batch, -1, -1)
+        m = self.msg(torch.cat([h[:, recv], h[:, send], z], dim=-1))
         agg = torch.zeros_like(h)
-        agg.index_add_(0, recv, m)
+        index = recv.view(1, -1, 1).expand(batch, -1, h.shape[-1])
+        agg.scatter_add_(1, index, m)
         g = self.upd(torch.cat([h, agg], dim=-1))
-        g[ground] = h[ground]
-        return g
+        g = g.clone()
+        g[:, ground] = h[:, ground]
+        return g.squeeze(0) if squeeze else g
 
 
 class TypePairGrit(nn.Module):
@@ -89,33 +98,44 @@ class TypePairGrit(nn.Module):
         types: torch.Tensor,
         island_mask: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        n = g.shape[0]
+        """``g`` is ``(N, d)`` or ``(B, N, d)``; ``p_dyn`` matches with leading batch if present."""
+        squeeze = g.dim() == 2
+        if squeeze:
+            g = g.unsqueeze(0)
+            p_dyn = p_dyn.unsqueeze(0)
+        batch, n, _ = g.shape
         pair_ij = self._pair_index(types)
-        eta = torch.cat([p_dyn, r_fixed], dim=-1)
+        if r_fixed.dim() == 3:
+            r = r_fixed.unsqueeze(0).expand(batch, -1, -1, -1)
+        else:
+            r = r_fixed
+        eta = torch.cat([p_dyn, r], dim=-1)
 
         wq, wk, wv = self.w_q[pair_ij], self.w_k[pair_ij], self.w_v[pair_ij]
-        q = torch.einsum("id,ijhad->ijha", g, wq)
-        k = torch.einsum("jd,ijhad->ijha", g, wk)
-        v = torch.einsum("jd,ijhad->ijha", g, wv)
-        ew = torch.einsum("ije,hae->ijha", eta, self.w_ew)
-        eb = torch.einsum("ije,hae->ijha", eta, self.w_eb)
+        q = torch.einsum("bid,ijhad->bijha", g, wq)
+        k = torch.einsum("bjd,ijhad->bijha", g, wk)
+        v = torch.einsum("bjd,ijhad->bijha", g, wv)
+        ew = torch.einsum("bije,hae->bijha", eta, self.w_ew)
+        eb = torch.einsum("bije,hae->bijha", eta, self.w_eb)
 
         u = (q + k) * ew
         c = F.relu(signed_sqrt(u) + eb)
 
-        logits = torch.einsum("ijha,hd->ijh", c, self.w_a.squeeze(1))
-        logits = logits.permute(0, 2, 1)
-        logits = logits.masked_fill(~island_mask.unsqueeze(1), -1e9)
+        logits = torch.einsum("bijha,hd->bijh", c, self.w_a.squeeze(1))
+        logits = logits.permute(0, 1, 3, 2)
+        logits = logits.masked_fill(~island_mask.view(1, n, 1, n), -1e9)
         alpha = torch.softmax(logits, dim=-1)
         alpha = torch.nan_to_num(alpha, nan=0.0)
 
-        ev_term = torch.einsum("ijha,had->ijhd", c, self.w_ev)
+        ev_term = torch.einsum("bijha,had->bijhd", c, self.w_ev)
         message = v + ev_term
-        o_heads = torch.einsum("ihj,ijhd->ihd", alpha, message)
-        o = self.w_o(o_heads.reshape(n, self.heads * self.d_h))
+        o_heads = torch.einsum("bihj,bijhd->bihd", alpha, message)
+        o = self.w_o(o_heads.reshape(batch, n, self.heads * self.d_h))
 
-        delta_p = self.w_eo(c.reshape(n, n, self.heads * self.d_h))
+        delta_p = self.w_eo(c.reshape(batch, n, n, self.heads * self.d_h))
         p_next = self.pair_norm(p_dyn + delta_p)
+        if squeeze:
+            return o.squeeze(0), p_next.squeeze(0)
         return o, p_next
 
 
@@ -137,10 +157,16 @@ class CompositeLayer(nn.Module):
         island_mask: torch.Tensor,
         ground_index: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        squeeze = h.dim() == 2
         g_full = self.mpnn(h, edge_index, z_edge)
-        g_phys = g_full[:ground_index]
+        if squeeze:
+            g_phys = g_full[:ground_index]
+            o, p_next = self.grit(g_phys, p_dyn, r_fixed, types, island_mask)
+            h_ground = h[ground_index : ground_index + 1]
+            h_phys = self.norm(h[:ground_index] + o)
+            return torch.cat([h_phys, h_ground], dim=0), p_next
+        g_phys = g_full[:, :ground_index]
         o, p_next = self.grit(g_phys, p_dyn, r_fixed, types, island_mask)
-        h_ground = h[ground_index : ground_index + 1]
-        h_phys = self.norm(h[:ground_index] + o)
-        h_out = torch.cat([h_phys, h_ground], dim=0)
-        return h_out, p_next
+        h_ground = h[:, ground_index : ground_index + 1]
+        h_phys = self.norm(h[:, :ground_index] + o)
+        return torch.cat([h_phys, h_ground], dim=1), p_next

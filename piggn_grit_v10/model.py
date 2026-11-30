@@ -46,8 +46,21 @@ class PiGnnGritV10(nn.Module):
         self.dec_slack = MlpGelu(d, 2, hidden=d, layers=3)
 
     def encode_nodes(self, x0: torch.Tensor, types: torch.Tensor) -> torch.Tensor:
-        n = x0.shape[0]
-        h = x0.new_zeros((n, self.cfg.d))
+        """``x0`` is ``(N, 4)`` or ``(B, N, 4)``."""
+        if x0.dim() == 2:
+            n = x0.shape[0]
+            h = x0.new_zeros((n, self.cfg.d))
+            for t, enc in (
+                (TYPE_PQ, self.enc_pq),
+                (TYPE_PV, self.enc_pv),
+                (TYPE_SLACK, self.enc_slack),
+            ):
+                mask = types == t
+                if mask.any():
+                    h[mask] = enc(x0[mask])
+            return h
+        batch, n, _ = x0.shape
+        h = x0.new_zeros((batch, n, self.cfg.d))
         for t, enc in (
             (TYPE_PQ, self.enc_pq),
             (TYPE_PV, self.enc_pv),
@@ -55,45 +68,115 @@ class PiGnnGritV10(nn.Module):
         ):
             mask = types == t
             if mask.any():
-                h[mask] = enc(x0[mask])
+                flat = x0[:, mask].reshape(-1, 4)
+                h[:, mask] = enc(flat).reshape(batch, int(mask.sum()), self.cfg.d)
         return h
 
     def decode(self, h: torch.Tensor, x0: torch.Tensor, types: torch.Tensor) -> torch.Tensor:
+        """``h``/``x0`` are ``(N, *)`` or ``(B, N, *)``."""
         out = x0.clone()
         pq, pv, slack = types == TYPE_PQ, types == TYPE_PV, types == TYPE_SLACK
+        if h.dim() == 2:
+            if pq.any():
+                d_v, d_th = self.dec_pq(h[pq]).unbind(-1)
+                out[pq, 2] = x0[pq, 2] * torch.exp(d_v)
+                out[pq, 3] = x0[pq, 3] + d_th
+            if pv.any():
+                d_q, d_th = self.dec_pv(h[pv]).unbind(-1)
+                out[pv, 1] = x0[pv, 1] + d_q
+                out[pv, 3] = x0[pv, 3] + d_th
+            if slack.any():
+                d_p, d_q = self.dec_slack(h[slack]).unbind(-1)
+                out[slack, 0] = x0[slack, 0] + d_p
+                out[slack, 1] = x0[slack, 1] + d_q
+            return out
+        batch = h.shape[0]
         if pq.any():
-            d_v, d_th = self.dec_pq(h[pq]).unbind(-1)
-            out[pq, 2] = x0[pq, 2] * torch.exp(d_v)
-            out[pq, 3] = x0[pq, 3] + d_th
+            n_pq = int(pq.sum())
+            d_v, d_th = self.dec_pq(h[:, pq].reshape(-1, self.cfg.d)).reshape(batch, n_pq, 2).unbind(-1)
+            out[:, pq, 2] = x0[:, pq, 2] * torch.exp(d_v)
+            out[:, pq, 3] = x0[:, pq, 3] + d_th
         if pv.any():
-            d_q, d_th = self.dec_pv(h[pv]).unbind(-1)
-            out[pv, 1] = x0[pv, 1] + d_q
-            out[pv, 3] = x0[pv, 3] + d_th
+            n_pv = int(pv.sum())
+            d_q, d_th = self.dec_pv(h[:, pv].reshape(-1, self.cfg.d)).reshape(batch, n_pv, 2).unbind(-1)
+            out[:, pv, 1] = x0[:, pv, 1] + d_q
+            out[:, pv, 3] = x0[:, pv, 3] + d_th
         if slack.any():
-            d_p, d_q = self.dec_slack(h[slack]).unbind(-1)
-            out[slack, 0] = x0[slack, 0] + d_p
-            out[slack, 1] = x0[slack, 1] + d_q
+            n_s = int(slack.sum())
+            d_p, d_q = self.dec_slack(h[:, slack].reshape(-1, self.cfg.d)).reshape(batch, n_s, 2).unbind(-1)
+            out[:, slack, 0] = x0[:, slack, 0] + d_p
+            out[:, slack, 1] = x0[:, slack, 1] + d_q
         return out
 
-    def forward(self, data: PowerFlowGraph) -> torch.Tensor:
-        h_phys = self.encode_nodes(data.x0, data.types)
-        h_g = self.enc_ground(data.x0.new_tensor([0.0, 0.0]))
-        h = torch.cat([h_phys, h_g.unsqueeze(0)], dim=0)
-        z_edge = self.enc_edge(data.edge_attr)
-        p_dyn = self.enc_pair(data.spectral_rpe)
-        r_fixed = data.spectral_rpe
+    def _trunk(
+        self,
+        x0: torch.Tensor,
+        types: torch.Tensor,
+        edge_attr: torch.Tensor,
+        edge_index: torch.Tensor,
+        spectral_rpe: torch.Tensor,
+        island_mask: torch.Tensor,
+        ground_index: int,
+        num_buses: int,
+    ) -> torch.Tensor:
+        batched = x0.dim() == 3
+        h_phys = self.encode_nodes(x0, types)
+        if batched:
+            batch = x0.shape[0]
+            h_g = self.enc_ground(x0.new_zeros((batch, 2)))
+            h = torch.cat([h_phys, h_g.unsqueeze(1)], dim=1)
+            p_dyn = self.enc_pair(spectral_rpe).unsqueeze(0).expand(batch, -1, -1, -1).contiguous()
+        else:
+            h_g = self.enc_ground(x0.new_tensor([0.0, 0.0]))
+            h = torch.cat([h_phys, h_g.unsqueeze(0)], dim=0)
+            p_dyn = self.enc_pair(spectral_rpe)
+        z_edge = self.enc_edge(edge_attr)
+        r_fixed = spectral_rpe
         for layer in self.layers:
             h, p_dyn = layer(
                 h,
                 z_edge,
-                data.edge_index,
+                edge_index,
                 p_dyn,
                 r_fixed,
-                data.types,
-                data.island_mask,
-                data.ground_index,
+                types,
+                island_mask,
+                ground_index,
             )
-        return self.decode(h[: data.num_buses], data.x0, data.types)
+        if batched:
+            return self.decode(h[:, :num_buses], x0, types)
+        return self.decode(h[:num_buses], x0, types)
+
+    def forward(self, data: PowerFlowGraph) -> torch.Tensor:
+        return self._trunk(
+            data.x0,
+            data.types,
+            data.edge_attr,
+            data.edge_index,
+            data.spectral_rpe,
+            data.island_mask,
+            data.ground_index,
+            data.num_buses,
+        )
+
+    def forward_batch(
+        self,
+        *,
+        x0: torch.Tensor,
+        types: torch.Tensor,
+        edge_attr: torch.Tensor,
+        edge_index: torch.Tensor,
+        spectral_rpe: torch.Tensor,
+        island_mask: torch.Tensor,
+        ground_index: int,
+        num_buses: int,
+    ) -> torch.Tensor:
+        """Same-topology batch: ``x0`` is ``(B, N, 4)``; topology tensors are shared."""
+        if x0.dim() != 3:
+            raise ValueError(f"forward_batch expects x0 (B, N, 4), got {tuple(x0.shape)}")
+        return self._trunk(
+            x0, types, edge_attr, edge_index, spectral_rpe, island_mask, ground_index, num_buses
+        )
 
     @staticmethod
     def count_parameters() -> int:
