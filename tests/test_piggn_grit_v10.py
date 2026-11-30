@@ -1,4 +1,4 @@
-"""Validation checks for PI-GNN–GRIT v1.0 (spec §18)."""
+"""Validation checks for PI-GNN–GRIT v1.0 (spec §18 + graph corrections)."""
 
 from __future__ import annotations
 
@@ -14,12 +14,14 @@ sys.path.insert(0, str(ROOT))
 
 from piggn_grit_v10 import (  # noqa: E402
     PiGnnGritV10,
+    check_moore_penrose,
     compute_spectral_rpe,
     graph_from_matpower_case,
     power_physics_loss,
     supervised_loss,
+    supervised_loss_components,
 )
-from piggn_grit_v10.graph import TYPE_PQ, TYPE_PV, TYPE_SLACK  # noqa: E402
+from piggn_grit_v10.graph import TYPE_PQ, TYPE_PV, TYPE_SLACK, initialize_physical_state  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -42,10 +44,11 @@ def test_forward_shape(case57_graph):
 def test_rpe_moore_penrose(case57_graph):
     y = case57_graph.ybus.cpu().numpy().astype(np.complex128)
     r = compute_spectral_rpe(y)
-    assert r.shape == (57, 57, 6)
     z = np.linalg.pinv(y)
-    assert np.isfinite(r).all() and np.isfinite(z).all()
-    assert abs(z[0, 0]) > 0
+    res = check_moore_penrose(y, z)
+    assert res["YZY"] < 1e-2
+    assert res["ZYZ"] < 1e-2
+    assert np.isfinite(r).all()
 
 
 def test_physics_loss_at_solution(case57_graph):
@@ -98,3 +101,60 @@ def test_physics_gradients(case57_graph):
     )
     loss.backward()
     assert model.dec_pq.net[0].weight.grad is not None
+
+
+def test_shunt_edges_bidirectional(case57_graph):
+    g = case57_graph.ground_index
+    recv, send = case57_graph.edge_index[0].tolist(), case57_graph.edge_index[1].tolist()
+    has_g2bus = any(r == g and s < g for r, s in zip(recv, send))
+    has_bus2g = any(s == g and r < g for r, s in zip(recv, send))
+    assert has_g2bus and has_bus2g
+
+
+def test_series_edges_exclude_line_charging(case57_graph):
+    """Series edge b must match 1/x only, not 1/x + BR_B/2."""
+    from pypower.case57 import case57
+    from pypower.ext2int import ext2int
+    from pypower.idx_brch import BR_R, BR_X, BR_B, F_BUS, T_BUS, BR_STATUS
+
+    branch = ext2int(case57())["branch"]
+    g = case57_graph
+    for row in branch:
+        if int(row[BR_STATUS]) <= 0 or float(row[BR_B]) == 0.0:
+            continue
+        i, j = int(row[F_BUS]), int(row[T_BUS])
+        z = complex(float(row[BR_R]), float(row[BR_X]))
+        if abs(z) < 1e-12:
+            continue
+        y = 1.0 / z
+        b_series = float(y.imag)
+        recv, send = g.edge_index[0], g.edge_index[1]
+        mask = (recv == i) & (send == j)
+        if not bool(mask.any()):
+            continue
+        b_edge = float(g.edge_attr[mask][0, 1])
+        assert abs(b_edge - b_series) < 1e-5
+        assert abs(b_edge - (b_series + float(row[BR_B]) / 2)) > 1e-4
+        break
+    else:
+        pytest.skip("no in-service branch with BR_B>0 found")
+
+
+def test_slack_q_uses_initialized_pv_q():
+    types = np.array([TYPE_SLACK, TYPE_PV, TYPE_PQ])
+    pd = np.array([0.0, 0.0, 0.5])
+    qd = np.array([0.0, 0.0, 0.5])
+    pg = np.array([0.0, 1.0, 0.0])
+    vm = np.ones(3)
+    va = np.zeros(3)
+    x0 = initialize_physical_state(types, pd, qd, pg, vm, va)
+    assert x0[1, 1] == 0.0
+    assert x0[2, 1] == -0.5
+    assert abs(x0[0, 1] - 0.5) < 1e-9
+
+
+def test_supervised_components_sum():
+    types = torch.tensor([TYPE_PQ, TYPE_PV, TYPE_SLACK])
+    x = torch.randn(3, 4)
+    parts = supervised_loss_components(x, x + 0.1, types)
+    assert torch.allclose(parts["sup"], parts["PQ"] + parts["PV"] + parts["Slack"])

@@ -1,4 +1,13 @@
-"""Graph construction, Ybus, and physically motivated initialization (Version 1.0)."""
+"""Graph construction, Ybus, and physically motivated initialization (Version 1.0).
+
+GNN edges:
+  * Series: ``[g_series, b_series]`` from branch ``r,x`` only (no line charging on the series edge).
+  * Shunt-to-ground: aggregated per-bus shunt including ``GS/BS`` (pu) plus half line-charging
+    from each incident branch. Both ``i→g`` and ``g→i`` so the physical bus receives ground messages.
+
+Limitations (baseline v1.0): transformer tap/shift are not in GNN series features; full ``Ybus``
+from MATPOWER is used for RPE and physics.
+"""
 
 from __future__ import annotations
 
@@ -7,10 +16,14 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
+from piggn_grit_v10.rpe import RpeNormStats, compute_spectral_rpe
+
 # Bus types: 0=PQ, 1=PV, 2=Slack (MATPOWER 1/2/3).
 TYPE_PQ = 0
 TYPE_PV = 1
 TYPE_SLACK = 2
+
+SHUNT_EPS = 1e-12
 
 
 @dataclass
@@ -21,16 +34,15 @@ class PowerFlowGraph:
     types: torch.Tensor  # (N,) int64
     x0: torch.Tensor  # (N, 4) P, Q, |V|, theta
     target: torch.Tensor  # (N, 4) reference solution
-    edge_index: torch.Tensor  # (2, E) directed, includes both series directions + shunt→ground
+    edge_index: torch.Tensor  # (2, E) directed series (both ways) + shunt (both ways)
     edge_attr: torch.Tensor  # (E, 2) raw [g, b]
     ybus: torch.Tensor  # (N, N) complex64
-    spectral_rpe: torch.Tensor  # (N, N, 6) float32
-    island_mask: torch.Tensor  # (N, N) bool — True where attention i←j allowed
+    spectral_rpe: torch.Tensor  # (N, N, 6) float32 (possibly channel-normalized)
+    island_mask: torch.Tensor  # (N, N) bool
     ground_index: int  # always num_buses
 
 
 def matpower_bus_types(bus: np.ndarray) -> np.ndarray:
-    """MATPOWER bus column 2 → 0/1/2."""
     mp = bus[:, 1].astype(np.int64)
     out = np.zeros(len(bus), dtype=np.int64)
     out[mp == 1] = TYPE_PQ
@@ -48,7 +60,6 @@ def series_admittance(r: float, x: float) -> tuple[float, float]:
 
 
 def build_island_mask(ybus: np.ndarray) -> np.ndarray:
-    """Connected components on |Y_offdiag|>0; allow self-attention; block cross-island."""
     n = ybus.shape[0]
     adj = np.abs(ybus) > 1e-10
     np.fill_diagonal(adj, False)
@@ -67,8 +78,7 @@ def build_island_mask(ybus: np.ndarray) -> np.ndarray:
                 if ri != rj:
                     parent[ri] = rj
     comp = np.array([find(i) for i in range(n)])
-    mask = comp.reshape(n, 1) == comp.reshape(1, n)
-    return mask
+    return comp.reshape(n, 1) == comp.reshape(1, n)
 
 
 def initialize_physical_state(
@@ -76,18 +86,15 @@ def initialize_physical_state(
     pd: np.ndarray,
     qd: np.ndarray,
     pg: np.ndarray,
-    qg: np.ndarray,
     vm_spec: np.ndarray,
     va_spec: np.ndarray,
 ) -> np.ndarray:
-    """Return (N,4) P,Q,|V|,θ initial estimates per spec §4 (no solution leakage)."""
+    """Physically motivated ``x0`` without solved reactive power (no ``Q_G`` in initialization)."""
     n = len(types)
-    p_net = pg - pd
-    q_net = qg - qd
-    slack = np.where(types == TYPE_SLACK)[0]
-    if len(slack) != 1:
-        raise ValueError(f"expected exactly one slack bus, got {len(slack)}")
-    s = int(slack[0])
+    slack_idx = np.where(types == TYPE_SLACK)[0]
+    if len(slack_idx) != 1:
+        raise ValueError(f"expected exactly one slack bus, got {len(slack_idx)}")
+    s = int(slack_idx[0])
     v_s = float(vm_spec[s])
     th_s = float(va_spec[s])
 
@@ -95,21 +102,50 @@ def initialize_physical_state(
     for i in range(n):
         t = types[i]
         if t == TYPE_PQ:
-            x0[i, 0] = p_net[i]
-            x0[i, 1] = q_net[i]
+            x0[i, 0] = float(pg[i] - pd[i])
+            x0[i, 1] = float(-qd[i])
             x0[i, 2] = v_s
             x0[i, 3] = th_s
         elif t == TYPE_PV:
-            x0[i, 0] = p_net[i]
-            x0[i, 1] = 0.0  # unavailable PF → zero net Q estimate
+            x0[i, 0] = float(pg[i] - pd[i])
+            x0[i, 1] = 0.0
             x0[i, 2] = float(vm_spec[i])
             x0[i, 3] = th_s
         else:
-            x0[i, 0] = -float(np.sum(p_net) - p_net[i])
-            x0[i, 1] = -float(np.sum(q_net) - q_net[i])
             x0[i, 2] = float(vm_spec[i])
             x0[i, 3] = float(va_spec[i])
+
+    mask = np.ones(n, dtype=bool)
+    mask[s] = False
+    x0[s, 0] = -float(np.sum(x0[mask, 0]))
+    x0[s, 1] = -float(np.sum(x0[mask, 1]))
     return x0
+
+
+def _aggregate_shunt_admittance(
+    bus: np.ndarray,
+    branch: np.ndarray,
+    base_mva: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Per-bus total shunt ``(G,B)`` in pu: bus ``GS/BS`` + half line charging at each terminal."""
+    from pypower.idx_bus import GS, BS
+    from pypower.idx_brch import BR_B, BR_STATUS, F_BUS, T_BUS
+
+    n = bus.shape[0]
+    g_sh = np.zeros(n, dtype=np.float64)
+    b_sh = np.zeros(n, dtype=np.float64)
+    g_sh += bus[:, GS] / base_mva
+    b_sh += bus[:, BS] / base_mva
+    for row in branch:
+        if int(row[BR_STATUS]) <= 0:
+            continue
+        bc = float(row[BR_B])
+        if abs(bc) < SHUNT_EPS:
+            continue
+        i, j = int(row[F_BUS]), int(row[T_BUS])
+        b_sh[i] += bc / 2.0
+        b_sh[j] += bc / 2.0
+    return g_sh, b_sh
 
 
 def graph_from_matpower_case(
@@ -118,22 +154,13 @@ def graph_from_matpower_case(
     device: torch.device | None = None,
     dtype: torch.dtype = torch.float32,
     rcond: float = 1e-12,
+    rpe_norm: RpeNormStats | None = None,
 ) -> PowerFlowGraph:
-    """Build graph from a MATPOWER dict (internal numbering, radians, per unit)."""
     from pypower.makeYbus import makeYbus
     from pypower.ext2int import ext2int
-    from pypower.idx_bus import PD, QD, VM, VA, GS, BS, BUS_TYPE
+    from pypower.idx_bus import PD, QD, VM, VA
     from pypower.idx_gen import PG, QG, GEN_BUS, GEN_STATUS
-    from pypower.idx_brch import (
-        F_BUS,
-        T_BUS,
-        BR_R,
-        BR_X,
-        BR_B,
-        TAP,
-        SHIFT,
-        BR_STATUS,
-    )
+    from pypower.idx_brch import F_BUS, T_BUS, BR_R, BR_X, BR_STATUS
 
     device = device or torch.device("cpu")
     int_mpc = ext2int(mpc)
@@ -157,7 +184,8 @@ def graph_from_matpower_case(
 
     vm = bus[:, VM]
     va = np.deg2rad(bus[:, VA])
-    x0 = initialize_physical_state(types, pd, qd, pg, qg, vm, va)
+    x0 = initialize_physical_state(types, pd, qd, pg, vm, va)
+
     target = np.zeros_like(x0)
     target[:, 0] = pg - pd
     target[:, 1] = qg - qd
@@ -166,14 +194,15 @@ def graph_from_matpower_case(
 
     ybus, _, _ = makeYbus(base_mva, bus, branch)
     ybus_np = np.asarray(ybus.todense())
-
-    from piggn_grit_v10.rpe import compute_spectral_rpe
-
-    rpe = compute_spectral_rpe(ybus_np, rcond=rcond)
     island = build_island_mask(ybus_np)
 
+    rpe_raw = compute_spectral_rpe(ybus_np, rcond=rcond)
+    rpe = rpe_norm.apply(rpe_raw) if rpe_norm is not None else rpe_raw
+
+    g_sh, b_sh = _aggregate_shunt_admittance(bus, branch, base_mva)
+    ground = n
     edges: list[tuple[int, int, float, float]] = []
-  # series branches (tap=1, shift=0 only in v1.0 baseline)
+
     for row in branch:
         if int(row[BR_STATUS]) <= 0:
             continue
@@ -181,16 +210,13 @@ def graph_from_matpower_case(
         g, b = series_admittance(float(row[BR_R]), float(row[BR_X]))
         if g == 0.0 and b == 0.0:
             continue
-        half_b = float(row[BR_B]) / 2.0
-        edges.append((i, j, g, b + half_b))
-        edges.append((j, i, g, b + half_b))
+        edges.append((i, j, g, b))
+        edges.append((j, i, g, b))
 
-    ground = n
     for i in range(n):
-        gs = float(bus[i, GS])
-        bs = float(bus[i, BS])
-        if abs(gs) > 1e-12 or abs(bs) > 1e-12:
-            edges.append((i, ground, gs, bs))
+        if abs(g_sh[i]) > SHUNT_EPS or abs(b_sh[i]) > SHUNT_EPS:
+            edges.append((i, ground, float(g_sh[i]), float(b_sh[i])))
+            edges.append((ground, i, float(g_sh[i]), float(b_sh[i])))
 
     if edges:
         ei = np.array([[e[0] for e in edges], [e[1] for e in edges]], dtype=np.int64)
@@ -209,5 +235,5 @@ def graph_from_matpower_case(
         ybus=torch.tensor(ybus_np, dtype=torch.complex64, device=device),
         spectral_rpe=torch.tensor(rpe, dtype=torch.float32, device=device),
         island_mask=torch.tensor(island, dtype=torch.bool, device=device),
-        ground_index=n,
+        ground_index=ground,
     )

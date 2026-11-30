@@ -18,6 +18,8 @@ from piggn_grit_v10 import (
     graph_from_matpower_case,
     power_physics_loss,
     supervised_loss,
+    supervised_loss_components,
+    fit_rpe_norm_stats,
 )
 
 
@@ -50,14 +52,26 @@ def main() -> None:
     p.add_argument("--lambda-physics", type=float, default=1.0)
     p.add_argument("--device", type=str, default="cpu")
     p.add_argument("--out", type=Path, default=Path("results/piggn_grit_v10_case57"))
+    p.add_argument("--rpe-norm", action="store_true", help="Channel-wise normalize RPE from training graphs")
     args = p.parse_args()
 
     device = torch.device(args.device)
     args.out.mkdir(parents=True, exist_ok=True)
 
+    rpe_norm = None
+    if args.rpe_norm:
+        from piggn_grit_v10.rpe import compute_spectral_rpe as _rpe
+
+        rpes = []
+        for _, mpc in load_solved_case57():
+            int_mpc = ext2int(mpc)
+            ybus, _, _ = makeYbus(float(int_mpc["baseMVA"]), int_mpc["bus"], int_mpc["branch"])
+            rpes.append(_rpe(np.asarray(ybus.todense())))
+        rpe_norm = fit_rpe_norm_stats(rpes)
+
     graphs = []
     for name, mpc in load_solved_case57():
-        g = graph_from_matpower_case(mpc, device=device)
+        g = graph_from_matpower_case(mpc, device=device, rpe_norm=rpe_norm)
         int_mpc = ext2int(mpc)
         bus = int_mpc["bus"]
         base_mva = float(int_mpc["baseMVA"])
@@ -90,16 +104,19 @@ def main() -> None:
         for name, g in graphs:
             opt.zero_grad(set_to_none=True)
             x_hat = model(g)
-            l_sup = supervised_loss(x_hat, g.target, g.types, scales)
+            parts = supervised_loss_components(x_hat, g.target, g.types, scales)
             l_phys = power_physics_loss(x_hat, g.ybus)
-            loss = l_sup + args.lambda_physics * l_phys
+            loss = parts["sup"] + args.lambda_physics * l_phys
             loss.backward()
             opt.step()
             epoch_loss += float(loss)
-        print(
-            f"epoch {epoch}/{args.epochs}  mean_loss={epoch_loss / len(graphs):.6g}",
-            flush=True,
-        )
+        if epoch == 1 or epoch % 10 == 0 or epoch == args.epochs:
+            print(
+                f"epoch {epoch}/{args.epochs}  total={epoch_loss / len(graphs):.6g}  "
+                f"L_PQ={float(parts['PQ']):.4g} L_PV={float(parts['PV']):.4g} "
+                f"L_slack={float(parts['Slack']):.4g} L_phys={float(l_phys):.4g}",
+                flush=True,
+            )
 
     ckpt = args.out / "last.pt"
     torch.save({"model": model.state_dict(), "config": cfg}, ckpt)

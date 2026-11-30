@@ -12,32 +12,49 @@ def angle_wrap_error(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     return torch.atan2(torch.sin(d), torch.cos(d))
 
 
-def supervised_loss(
+def supervised_loss_components(
     x_hat: torch.Tensor,
     x_star: torch.Tensor,
     types: torch.Tensor,
     scales: dict[str, float] | None = None,
-) -> torch.Tensor:
-    """Type-specific supervision on the two unknowns per bus (§12)."""
+) -> dict[str, torch.Tensor]:
+    """Per-type supervised MSE on the two unknowns each decoder predicts."""
     scales = scales or {"P": 1.0, "Q": 1.0, "V": 1.0, "theta": 1.0}
     s_p, s_q, s_v, s_th = scales["P"], scales["Q"], scales["V"], scales["theta"]
-    loss = x_hat.new_tensor(0.0)
+    zero = x_hat.new_tensor(0.0)
+    parts: dict[str, torch.Tensor] = {}
     pq = types == TYPE_PQ
     pv = types == TYPE_PV
     slack = types == TYPE_SLACK
     if pq.any():
         dv = (x_hat[pq, 2] - x_star[pq, 2]) / s_v
         de = angle_wrap_error(x_hat[pq, 3], x_star[pq, 3]) / s_th
-        loss = loss + (dv.pow(2) + de.pow(2)).mean()
+        parts["PQ"] = (dv.pow(2) + de.pow(2)).mean()
+    else:
+        parts["PQ"] = zero
     if pv.any():
         dq = (x_hat[pv, 1] - x_star[pv, 1]) / s_q
         de = angle_wrap_error(x_hat[pv, 3], x_star[pv, 3]) / s_th
-        loss = loss + (dq.pow(2) + de.pow(2)).mean()
+        parts["PV"] = (dq.pow(2) + de.pow(2)).mean()
+    else:
+        parts["PV"] = zero
     if slack.any():
         dp = (x_hat[slack, 0] - x_star[slack, 0]) / s_p
         dq = (x_hat[slack, 1] - x_star[slack, 1]) / s_q
-        loss = loss + (dp.pow(2) + dq.pow(2)).mean()
-    return loss
+        parts["Slack"] = (dp.pow(2) + dq.pow(2)).mean()
+    else:
+        parts["Slack"] = zero
+    parts["sup"] = parts["PQ"] + parts["PV"] + parts["Slack"]
+    return parts
+
+
+def supervised_loss(
+    x_hat: torch.Tensor,
+    x_star: torch.Tensor,
+    types: torch.Tensor,
+    scales: dict[str, float] | None = None,
+) -> torch.Tensor:
+    return supervised_loss_components(x_hat, x_star, types, scales)["sup"]
 
 
 def power_physics_loss(x_hat: torch.Tensor, ybus: torch.Tensor) -> torch.Tensor:
