@@ -1,0 +1,335 @@
+"""TPGT-parity edge/RPE channel zero-ablation for PI-GNN–GRIT (eval-time only).
+
+Same semantics as ``train_tpgt_task11.collect_rpe_channel_ablation`` /
+``run_checkpoint_edge_feature_ablation``: on a fixed validation batch, score PBL
+with full RPE, then zero each spectral channel one-by-one and report ΔPBL.
+Does not change the six-channel RPE used in normal training.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+from piggn_grit_v10.layers import RPE_DIM
+from piggn_grit_v10.metrics import nodal_power_residual, pbl_per_bus
+from piggn_grit_v10.model import PiGnnGritV10
+from piggn_grit_v10.rpe import RPE_FEATURE_NAMES
+from piggn_grit_v10.task11_data import GraphTopologyCache
+
+ABLATION_SAMPLE_COUNT = 32
+
+
+def wants_rpe_ablation(*, default: bool = True) -> bool:
+    """Match TPGT: ``--no-rpe-ablation`` / ``--rpe-ablation`` / env override."""
+    if "--no-rpe-ablation" in sys.argv:
+        return False
+    if "--rpe-ablation" in sys.argv:
+        return True
+    for key in ("PIGGN_RPE_ABLATION", "GENCO_PIGGN_RPE_ABLATION"):
+        flag = os.environ.get(key, "").strip().lower()
+        if flag in ("0", "false", "no", "off"):
+            return False
+        if flag in ("1", "true", "yes", "on"):
+            return True
+    return bool(default)
+
+
+def dominant_network_id(cache: GraphTopologyCache) -> int:
+    counts = torch.bincount(
+        cache.split.network_index, minlength=len(cache.split.networks)
+    )
+    return int(torch.argmax(counts))
+
+
+def debug_sample_index(
+    cache: GraphTopologyCache, network_id: int = 0, count: int = ABLATION_SAMPLE_COUNT
+) -> np.ndarray:
+    """First ``count`` cases on ``network_id`` (same idea as TPGT)."""
+    index = torch.nonzero(cache.split.network_index == network_id, as_tuple=False).flatten()
+    take = min(int(count), int(index.numel()))
+    return index[:take].cpu().numpy().astype(np.int64)
+
+
+def pair_encoder_input_weight_norms(model: PiGnnGritV10) -> list[dict[str, float]]:
+    """L2 of each input column of ``enc_pair`` first Linear (structural, not causal)."""
+    first = model.enc_pair.net[0]
+    if not isinstance(first, nn.Linear):
+        raise TypeError("enc_pair first layer must be Linear")
+    norms = torch.linalg.vector_norm(first.weight.detach(), dim=0)
+    if int(norms.numel()) != RPE_DIM:
+        raise RuntimeError(
+            f"enc_pair expects {RPE_DIM} RPE inputs, got weight cols={int(norms.numel())}"
+        )
+    return [
+        {"name": RPE_FEATURE_NAMES[channel], "weight_l2": float(norms[channel])}
+        for channel in range(RPE_DIM)
+    ]
+
+
+def eval_batch_pbl(
+    model: PiGnnGritV10,
+    cache: GraphTopologyCache,
+    indices: np.ndarray,
+    *,
+    spectral_rpe: torch.Tensor | None = None,
+    eval_batch: int = 64,
+) -> dict[str, float]:
+    """Mean / max / p95 PBL on ``indices``; optional RPE override (ablation)."""
+    from piggn_grit_v10.losses import supervised_loss
+
+    model.eval()
+    idx = np.asarray(indices, dtype=np.int64)
+    if idx.size == 0:
+        return {
+            "pbl_mean": float("nan"),
+            "pbl_max": float("nan"),
+            "pbl_p95": float("nan"),
+            "state_mse": float("nan"),
+            "total_loss": float("nan"),
+            "n_cases": 0.0,
+        }
+    scenario_means: list[float] = []
+    bus_chunks: list[np.ndarray] = []
+    state_acc = 0.0
+    with torch.no_grad():
+        for start in range(0, idx.size, max(1, int(eval_batch))):
+            chunk = idx[start : start + int(eval_batch)]
+            static, x0, target = cache.batch_tensors(chunk)
+            rpe = spectral_rpe if spectral_rpe is not None else static.spectral_rpe
+            pred = model.forward_batch(
+                x0=x0,
+                types=static.types,
+                edge_attr=static.edge_attr,
+                edge_index=static.edge_index,
+                spectral_rpe=rpe,
+                island_mask=static.island_mask,
+                ground_index=static.ground_index,
+                num_buses=static.num_buses,
+            )
+            residual = nodal_power_residual(pred, static.ybus)
+            per_bus = pbl_per_bus(residual)
+            scenario_means.extend(per_bus.mean(dim=-1).tolist())
+            bus_chunks.append(per_bus.reshape(-1).cpu().numpy())
+            state_acc += float(supervised_loss(pred, target, static.types).detach()) * int(
+                chunk.size
+            )
+    model.train()
+    flat = np.concatenate(bus_chunks) if bus_chunks else np.array([], dtype=np.float64)
+    n = float(idx.size)
+    pbl_mean = float(np.mean(scenario_means)) if scenario_means else float("nan")
+    state_mse = state_acc / max(n, 1.0)
+    return {
+        "pbl_mean": pbl_mean,
+        "pbl_max": float(flat.max()) if flat.size else float("nan"),
+        "pbl_p95": float(np.quantile(flat, 0.95)) if flat.size else float("nan"),
+        "state_mse": float(state_mse),
+        "total_loss": float(state_mse),  # TPGT field name; PI-GNN ablation uses state as stand-in
+        "n_cases": n,
+    }
+
+
+def collect_rpe_channel_ablation(
+    model: PiGnnGritV10,
+    cache: GraphTopologyCache,
+    indices: np.ndarray,
+    *,
+    eval_batch: int = 64,
+) -> tuple[dict[str, float], list[dict[str, float]]]:
+    """Zero each spectral RPE channel one-by-one; compare to the full-RPE baseline.
+
+    Covers every entry of ``RPE_FEATURE_NAMES`` (6-ch Version 1.0).
+    """
+    if len(RPE_FEATURE_NAMES) != RPE_DIM:
+        raise RuntimeError(
+            f"RPE_FEATURE_NAMES length {len(RPE_FEATURE_NAMES)} != RPE_DIM={RPE_DIM}"
+        )
+    idx = np.asarray(indices, dtype=np.int64)
+    if idx.size == 0:
+        empty = {
+            "pbl_mean": float("nan"),
+            "pbl_max": float("nan"),
+            "pbl_p95": float("nan"),
+            "state_mse": float("nan"),
+            "total_loss": float("nan"),
+            "n_cases": 0.0,
+        }
+        rows = [
+            {
+                "name": name,
+                "channel": int(channel),
+                "delta_pbl_mean": float("nan"),
+                "delta_state_mse": float("nan"),
+                "delta_total_loss": float("nan"),
+                "pbl_mean": float("nan"),
+                "state_mse": float("nan"),
+                "total_loss": float("nan"),
+            }
+            for channel, name in enumerate(RPE_FEATURE_NAMES)
+        ]
+        return empty, rows
+    # Ablation batch must share one topology so a single RPE tensor is valid.
+    nids = cache.split.network_index[idx].cpu().numpy()
+    if not np.all(nids == nids[0]):
+        raise ValueError("collect_rpe_channel_ablation requires a single topology")
+    static, _x0, _tgt = cache.batch_tensors(idx[:1])
+    baseline = eval_batch_pbl(model, cache, idx, eval_batch=eval_batch)
+    rows: list[dict[str, float]] = []
+    for channel, name in enumerate(RPE_FEATURE_NAMES):
+        rpe_ablated = static.spectral_rpe.clone()
+        rpe_ablated[..., channel] = 0.0
+        metrics = eval_batch_pbl(
+            model, cache, idx, spectral_rpe=rpe_ablated, eval_batch=eval_batch
+        )
+        rows.append(
+            {
+                "name": name,
+                "channel": int(channel),
+                "delta_pbl_mean": metrics["pbl_mean"] - baseline["pbl_mean"],
+                "delta_state_mse": metrics["state_mse"] - baseline["state_mse"],
+                "delta_total_loss": metrics["total_loss"] - baseline["total_loss"],
+                "pbl_mean": metrics["pbl_mean"],
+                "state_mse": metrics["state_mse"],
+                "total_loss": metrics["total_loss"],
+            }
+        )
+    if len(rows) != RPE_DIM:
+        raise RuntimeError(
+            f"edge/RPE ablation covered {len(rows)} channels, expected RPE_DIM={RPE_DIM}"
+        )
+    return baseline, rows
+
+
+def format_rpe_effectiveness_diagnostics(
+    weight_rows: list[dict[str, float]],
+    baseline: dict[str, float] | None,
+    ablation_rows: list[dict[str, float]] | None,
+) -> str:
+    """Same console layout as TPGT ``format_rpe_effectiveness_diagnostics``."""
+    lines = ["Pair-encoder input weight L2 per RPE channel (structural; not causal):"]
+    for row in sorted(weight_rows, key=lambda item: item["weight_l2"], reverse=True):
+        lines.append(f"  {row['name']:12s} weight_l2 {row['weight_l2']:.4g}")
+    if baseline is None or ablation_rows is None:
+        lines.append(
+            "Pair/RPE channel ablation: not run "
+            "(use --rpe-ablation or PIGGN_RPE_ABLATION=1; disable with --no-rpe-ablation)."
+        )
+        return "\n".join(lines)
+    n_ch = len(ablation_rows)
+    lines.append(
+        f"Edge/RPE zero-ablation ({n_ch} channels, one-by-one) on same batch "
+        f"(baseline PBL mean {baseline['pbl_mean']:.6g}, state_mse {baseline['state_mse']:.6g}):"
+    )
+    lines.append(
+        "  Positive ΔPBL after zeroing => channel helped; negative ΔPBL => zeroing improved metrics (hurting/noisy)."
+    )
+    for row in sorted(ablation_rows, key=lambda item: item["delta_pbl_mean"], reverse=True):
+        lines.append(
+            f"  {row['name']:12s} ΔPBL {row['delta_pbl_mean']:+.4g}  "
+            f"Δstate_mse {row['delta_state_mse']:+.4g}  Δloss {row['delta_total_loss']:+.4g}"
+        )
+    return "\n".join(lines)
+
+
+def _append_seed_metrics(seed_dir: Path, payload: dict[str, Any]) -> None:
+    path = seed_dir / "metrics.jsonl"
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload) + "\n")
+
+
+def _append_seed_log(seed_dir: Path, text: str) -> None:
+    path = seed_dir / "training_log.txt"
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(text if text.endswith("\n") else text + "\n")
+        handle.write("\n")
+
+
+def _write_seed_report(seed_dir: Path, epoch: int, filename: str, text: str) -> Path:
+    report_dir = seed_dir / "reports" / f"epoch_{epoch:03d}"
+    report_dir.mkdir(parents=True, exist_ok=True)
+    path = report_dir / filename
+    path.write_text(text if text.endswith("\n") else text + "\n", encoding="utf-8")
+    return path
+
+
+def _write_seed_json(seed_dir: Path, epoch: int, filename: str, payload: dict[str, Any]) -> Path:
+    report_dir = seed_dir / "reports" / f"epoch_{epoch:03d}"
+    report_dir.mkdir(parents=True, exist_ok=True)
+    path = report_dir / filename
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def run_checkpoint_edge_feature_ablation(
+    model: PiGnnGritV10,
+    cache: GraphTopologyCache,
+    *,
+    seed_dir: Path | None = None,
+    epoch: int | None = None,
+    tag: str = "",
+    sample_count: int = ABLATION_SAMPLE_COUNT,
+    eval_batch: int = 64,
+) -> str:
+    """Zero-ablate every spectral RPE channel; print and archive on checkpoint epochs.
+
+    Intended for every ``CHECKPOINT_EVERY`` (=3) epoch, matching TPGT Task 1.1.
+    """
+    net_id = dominant_network_id(cache)
+    indices = debug_sample_index(cache, network_id=net_id, count=sample_count)
+    weight_rows = pair_encoder_input_weight_norms(model)
+    baseline, ablation_rows = collect_rpe_channel_ablation(
+        model, cache, indices, eval_batch=eval_batch
+    )
+    header = "=== Edge/RPE channel zero-ablation (all channels, one-by-one)"
+    if tag:
+        header += f" — {tag}"
+    elif indices.size:
+        header += (
+            f" — network {net_id}, {int(indices.size)} valid cases"
+        )
+    header += " ==="
+    body = format_rpe_effectiveness_diagnostics(weight_rows, baseline, ablation_rows)
+    text = header + "\n" + body
+    if seed_dir is None:
+        print(text, flush=True)
+    else:
+        _append_seed_log(seed_dir, text)
+        print(text, flush=True)
+        if epoch is not None:
+            _write_seed_report(seed_dir, int(epoch), "edge_feature_ablation.txt", text)
+            _write_seed_json(
+                seed_dir,
+                int(epoch),
+                "edge_feature_ablation.json",
+                {
+                    "epoch": int(epoch),
+                    "tag": tag,
+                    "attention_kind": "grit",
+                    "feature_names": list(RPE_FEATURE_NAMES),
+                    "n_channels": len(RPE_FEATURE_NAMES),
+                    "network_id": int(net_id),
+                    "n_cases": int(indices.size),
+                    "baseline": baseline,
+                    "rows": ablation_rows,
+                },
+            )
+            _append_seed_metrics(
+                seed_dir,
+                {
+                    "event": "edge_feature_ablation",
+                    "epoch": int(epoch),
+                    "n_channels": len(RPE_FEATURE_NAMES),
+                    "baseline_pbl_mean": baseline["pbl_mean"],
+                    "delta_pbl_by_channel": {
+                        row["name"]: row["delta_pbl_mean"] for row in ablation_rows
+                    },
+                },
+            )
+    return text

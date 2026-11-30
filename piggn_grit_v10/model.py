@@ -131,7 +131,9 @@ class PiGnnGritV10(nn.Module):
         island_mask: torch.Tensor,
         ground_index: int,
         num_buses: int,
-    ) -> torch.Tensor:
+        *,
+        return_intermediates: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, dict]:
         batched = x0.dim() == 3
         h_phys = self.encode_nodes(x0, types)
         if batched:
@@ -145,8 +147,9 @@ class PiGnnGritV10(nn.Module):
             p_dyn = self.enc_pair(spectral_rpe)
         z_edge = self.enc_edge(edge_attr)
         r_fixed = spectral_rpe
+        layer_infos: list[dict] = []
         for layer in self.layers:
-            h, p_dyn = layer(
+            out = layer(
                 h,
                 z_edge,
                 edge_index,
@@ -155,12 +158,36 @@ class PiGnnGritV10(nn.Module):
                 types,
                 island_mask,
                 ground_index,
+                return_intermediates=return_intermediates,
             )
+            if return_intermediates:
+                h, p_dyn, info = out
+                layer_infos.append(info)
+            else:
+                h, p_dyn = out
         if batched:
-            return self.decode(h[:, :num_buses], x0, types)
-        return self.decode(h[:num_buses], x0, types)
+            pred = self.decode(h[:, :num_buses], x0, types)
+        else:
+            pred = self.decode(h[:num_buses], x0, types)
+        if return_intermediates:
+            with torch.no_grad():
+                extras = {
+                    "h_phys0_norm": float(h_phys.norm()),
+                    "p_dyn0_norm": float(
+                        self.enc_pair(spectral_rpe).norm()
+                        if not batched
+                        else self.enc_pair(spectral_rpe).norm()
+                    ),
+                    "r_fixed_norm": float(r_fixed.norm()),
+                    "z_edge_norm": float(z_edge.norm()),
+                    "layers": layer_infos,
+                }
+            return pred, extras
+        return pred
 
-    def forward(self, data: PowerFlowGraph) -> torch.Tensor:
+    def forward(
+        self, data: PowerFlowGraph, *, return_intermediates: bool = False
+    ) -> torch.Tensor | tuple[torch.Tensor, dict]:
         return self._trunk(
             data.x0,
             data.types,
@@ -170,6 +197,7 @@ class PiGnnGritV10(nn.Module):
             data.island_mask,
             data.ground_index,
             data.num_buses,
+            return_intermediates=return_intermediates,
         )
 
     def forward_batch(
@@ -183,12 +211,21 @@ class PiGnnGritV10(nn.Module):
         island_mask: torch.Tensor,
         ground_index: int,
         num_buses: int,
-    ) -> torch.Tensor:
+        return_intermediates: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, dict]:
         """Same-topology batch: ``x0`` is ``(B, N, 4)``; topology tensors are shared."""
         if x0.dim() != 3:
             raise ValueError(f"forward_batch expects x0 (B, N, 4), got {tuple(x0.shape)}")
         return self._trunk(
-            x0, types, edge_attr, edge_index, spectral_rpe, island_mask, ground_index, num_buses
+            x0,
+            types,
+            edge_attr,
+            edge_index,
+            spectral_rpe,
+            island_mask,
+            ground_index,
+            num_buses,
+            return_intermediates=return_intermediates,
         )
 
     @staticmethod

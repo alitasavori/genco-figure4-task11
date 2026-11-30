@@ -6,6 +6,18 @@ from dataclasses import dataclass
 
 import numpy as np
 
+# Channel order matches ``compute_spectral_rpe`` stack (and ``layers.RPE_DIM=6``).
+# Names mirror TPGT ``RPE_FEATURE_NAMES`` so ablation JSON/logs stay comparable.
+RPE_FEATURE_NAMES: tuple[str, ...] = (
+    "Z_Re",
+    "Z_Im",
+    "ZHZ_Re",
+    "ZHZ_Im",
+    "ZZH_Re",
+    "ZZH_Im",
+)
+RPE_DIM = len(RPE_FEATURE_NAMES)
+
 
 def compute_spectral_rpe(ybus: np.ndarray, rcond: float = 1e-12) -> np.ndarray:
     """Moore–Penrose pseudoinverse RPE: stack Re/Im of Z, Z^H Z, Z Z^H."""
@@ -25,6 +37,8 @@ def compute_spectral_rpe(ybus: np.ndarray, rcond: float = 1e-12) -> np.ndarray:
         ],
         axis=-1,
     )
+    if r.shape[-1] != RPE_DIM:
+        raise RuntimeError(f"spectral RPE last-dim {r.shape[-1]} != RPE_DIM={RPE_DIM}")
     return r.astype(np.float32)
 
 

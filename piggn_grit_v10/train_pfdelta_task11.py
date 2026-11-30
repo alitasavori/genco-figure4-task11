@@ -20,7 +20,13 @@ from piggn_grit_v10.losses import (
 )
 from piggn_grit_v10.metrics import format_pbl_report
 from piggn_grit_v10.model import PiGnnGritConfig, PiGnnGritV10
-from piggn_grit_v10.rpe import RpeNormStats
+from piggn_grit_v10.periodic_diagnostics import (
+    is_periodic_diag_epoch,
+    run_periodic_diagnostics,
+    wants_periodic_diagnostics,
+)
+from piggn_grit_v10.rpe import RPE_DIM, RpeNormStats
+from piggn_grit_v10.rpe_ablation import run_checkpoint_edge_feature_ablation, wants_rpe_ablation
 from piggn_grit_v10.task11_data import (
     DEFAULT_LR,
     GraphTopologyCache,
@@ -473,10 +479,13 @@ def train_one_seed(
     rpe_norm: RpeNormStats | None,
     allow_resume: bool = True,
     data_fraction: float | None = None,
+    run_periodic_diags: bool | None = None,
 ) -> tuple[PiGnnGritV10, dict[str, dict[str, float]]]:
     set_seed(seed)
     cfg = PiGnnGritConfig()
     model = PiGnnGritV10(cfg).to(device)
+    if run_periodic_diags is None:
+        run_periodic_diags = wants_periodic_diagnostics(default=True)
     opt = torch.optim.AdamW(model.parameters(), lr=lr)
     n_train = int(train_cache.split.count)
     order = np.arange(n_train)
@@ -502,11 +511,47 @@ def train_one_seed(
     last_test: dict[str, dict[str, float]] = {}
     print(f"[piggn] checkpoints → {seed_dir.resolve()}", flush=True)
     print(f"[piggn] figures     → {fig_dir.resolve()}", flush=True)
+    rpe_ablate_on = wants_rpe_ablation(default=True)
     print(
         f"[piggn] every {CHECKPOINT_EVERY} epochs: val PBL + test PBL + "
-        f"figure4_task1.1_piggn*.png (same cadence as TPGT)",
+        f"figure4_task1.1_piggn*.png"
+        + (
+            f" + Edge/RPE zero-ablation (all {RPE_DIM} channels, one-by-one)"
+            if rpe_ablate_on
+            else " (RPE ablation OFF)"
+        )
+        + " (same cadence as TPGT)",
         flush=True,
     )
+    if run_periodic_diags:
+        print(
+            "[piggn] periodic diagnostics ON at epochs 0,1, then every "
+            f"{CHECKPOINT_EVERY} (D1–D13 → {out_dir / 'periodic_diagnostics'}); "
+            "disable with --skip-periodic-diagnostics / PIGGN_PERIODIC_DIAGNOSTICS=0",
+            flush=True,
+        )
+    else:
+        print("[piggn] periodic diagnostics OFF", flush=True)
+
+    def _maybe_periodic(ep: int) -> None:
+        if not run_periodic_diags or val_cache is None:
+            return
+        if not is_periodic_diag_epoch(ep):
+            return
+        try:
+            run_periodic_diagnostics(
+                model=model,
+                train_cache=train_cache,
+                val_cache=val_cache,
+                epoch=int(ep),
+                out_dir=out_dir,
+                scales=scales,
+                lambda_physics=float(lambda_physics),
+                eval_batch=micro_batch,
+                optimizer=opt,
+            )
+        except Exception as exc:  # noqa: BLE001 — diags must not abort training
+            print(f"[piggn] periodic diagnostics skipped @ epoch {ep}: {exc}", flush=True)
     # Model selection: lowest validation PBL (never test). Track best.pt separately from last.pt.
     best_val = float("inf")
     best_epoch = -1
@@ -561,6 +606,10 @@ def train_one_seed(
             val_pbl=best_val if best_val < float("inf") else None,
         )
         return model, last_test
+
+    # Epoch 0: pre-training diagnostics on the (possibly resumed) weights.
+    if start_epoch <= 1:
+        _maybe_periodic(0)
 
     for epoch in range(start_epoch, epochs + 1):
         t_ep = _time.perf_counter()
@@ -732,6 +781,24 @@ def train_one_seed(
                 )
             except Exception as exc:  # noqa: BLE001 — plots must not abort training
                 print(f"[piggn] val PBL curve skipped: {exc}", flush=True)
+            # TPGT parity: zero-ablate every RPE channel on checkpoint epochs
+            # (every CHECKPOINT_EVERY), even when other debug is off.
+            if val_cache is not None and wants_rpe_ablation(default=True):
+                try:
+                    run_checkpoint_edge_feature_ablation(
+                        model,
+                        val_cache,
+                        seed_dir=seed_dir,
+                        epoch=epoch,
+                        tag=(
+                            f"seed {seed} epoch {epoch} "
+                            f"(valid sample, every {CHECKPOINT_EVERY} epochs)"
+                        ),
+                        eval_batch=micro_batch,
+                    )
+                except Exception as exc:  # noqa: BLE001 — ablation must not abort training
+                    print(f"[piggn] RPE zero-ablation skipped: {exc}", flush=True)
+            _maybe_periodic(epoch)
             if test_caches:
                 try:
                     last_test = publish_checkpoint(
@@ -971,7 +1038,35 @@ def main() -> None:
         action="store_true",
         help="Allow resume even if run_config.json knobs differ",
     )
+    p.add_argument(
+        "--skip-periodic-diagnostics",
+        action="store_true",
+        help="Skip D1–D13 periodic diagnostics (epochs 0,1,3,6,…)",
+    )
+    p.add_argument(
+        "--periodic-diagnostics",
+        action="store_true",
+        help="Force-enable periodic diagnostics (default ON unless env disables)",
+    )
+    p.add_argument(
+        "--no-rpe-ablation",
+        action="store_true",
+        help="Skip Edge/RPE channel zero-ablation on checkpoint epochs",
+    )
+    p.add_argument(
+        "--rpe-ablation",
+        action="store_true",
+        help="Force-enable RPE zero-ablation (default ON)",
+    )
     args = p.parse_args()
+    if args.skip_periodic_diagnostics:
+        os.environ["PIGGN_PERIODIC_DIAGNOSTICS"] = "0"
+    elif args.periodic_diagnostics:
+        os.environ["PIGGN_PERIODIC_DIAGNOSTICS"] = "1"
+    if args.no_rpe_ablation:
+        os.environ["PIGGN_RPE_ABLATION"] = "0"
+    elif args.rpe_ablation:
+        os.environ["PIGGN_RPE_ABLATION"] = "1"
 
     if args.data_fraction is not None:
         os.environ["PIGGN_DATA_FRACTION"] = str(args.data_fraction)
@@ -1133,6 +1228,7 @@ def main() -> None:
             rpe_norm=rpe_norm,
             allow_resume=allow_resume,
             data_fraction=fraction,
+            run_periodic_diags=wants_periodic_diagnostics(default=True),
         )
         if last_test:
             all_test_reports[str(seed)] = last_test

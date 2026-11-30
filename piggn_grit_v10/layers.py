@@ -13,8 +13,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from piggn_grit_v10.rpe import RPE_DIM
+
 NUM_TYPE_PAIRS = 9
-RPE_DIM = 6
 
 
 def signed_sqrt(x: torch.Tensor) -> torch.Tensor:
@@ -94,8 +95,14 @@ class TypePairGrit(nn.Module):
         r_fixed: torch.Tensor,
         types: torch.Tensor,
         island_mask: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """``g`` is ``(N, d)`` or ``(B, N, d)``; ``p_dyn`` matches with leading batch if present."""
+        *,
+        return_attention: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, dict]:
+        """``g`` is ``(N, d)`` or ``(B, N, d)``; ``p_dyn`` matches with leading batch if present.
+
+        When ``return_attention=True``, also returns a diagnostics dict (eval-only hook;
+        default False — no training-path change).
+        """
         squeeze = g.dim() == 2
         if squeeze:
             g = g.unsqueeze(0)
@@ -156,6 +163,28 @@ class TypePairGrit(nn.Module):
 
         o = self.w_o(o_heads.reshape(batch, n, self.heads * self.d_h))
         p_next = self.pair_norm(p_dyn + delta_p)
+        if return_attention:
+            with torch.no_grad():
+                # Per-head entropy / mass stats over allowed senders.
+                pair_mask = island_mask.view(1, n, 1, n).expand_as(alpha)
+                alpha_safe = alpha.clamp_min(1e-12)
+                ent = -(alpha_safe * alpha_safe.log()).sum(dim=-1)  # B,N,H
+                row_ok = island_mask.any(dim=-1)  # (N,)
+                ent = ent.masked_fill(~row_ok.view(1, n, 1), float("nan"))
+                attn_info = {
+                    "alpha_mean": float(alpha[pair_mask].mean()) if pair_mask.any() else float("nan"),
+                    "alpha_max": float(alpha[pair_mask].max()) if pair_mask.any() else float("nan"),
+                    "entropy_mean": float(torch.nanmean(ent)),
+                    "row_sum_mean": float(alpha.sum(dim=-1).mean()),
+                    "n_nan_alpha": int(torch.isnan(alpha).sum()),
+                    "p_dyn_norm": float(p_dyn.norm()),
+                    "r_fixed_norm": float(r.norm()),
+                    "delta_p_norm": float(delta_p.norm()),
+                    "o_norm": float(o.norm()),
+                }
+            if squeeze:
+                return o.squeeze(0), p_next.squeeze(0), attn_info
+            return o, p_next, attn_info
         if squeeze:
             return o.squeeze(0), p_next.squeeze(0)
         return o, p_next
@@ -178,17 +207,61 @@ class CompositeLayer(nn.Module):
         types: torch.Tensor,
         island_mask: torch.Tensor,
         ground_index: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        *,
+        return_intermediates: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, dict]:
         squeeze = h.dim() == 2
         g_full = self.mpnn(h, edge_index, z_edge)
         if squeeze:
             g_phys = g_full[:ground_index]
-            o, p_next = self.grit(g_phys, p_dyn, r_fixed, types, island_mask)
+            grit_out = self.grit(
+                g_phys, p_dyn, r_fixed, types, island_mask, return_attention=return_intermediates
+            )
+            if return_intermediates:
+                o, p_next, attn = grit_out
+            else:
+                o, p_next = grit_out
+                attn = None
             h_ground = h[ground_index : ground_index + 1]
-            h_phys = self.norm(h[:ground_index] + o)
-            return torch.cat([h_phys, h_ground], dim=0), p_next
+            pre_norm = h[:ground_index] + o
+            h_phys = self.norm(pre_norm)
+            out_h = torch.cat([h_phys, h_ground], dim=0)
+            if return_intermediates:
+                with torch.no_grad():
+                    info = {
+                        "g_phys_norm": float(g_phys.norm()),
+                        "o_norm": float(o.norm()),
+                        "h_phys_norm": float(h_phys.norm()),
+                        "pre_norm_norm": float(pre_norm.norm()),
+                        "p_dyn_in_norm": float(p_dyn.norm()),
+                        "p_dyn_out_norm": float(p_next.norm()),
+                        "attention": attn,
+                    }
+                return out_h, p_next, info
+            return out_h, p_next
         g_phys = g_full[:, :ground_index]
-        o, p_next = self.grit(g_phys, p_dyn, r_fixed, types, island_mask)
+        grit_out = self.grit(
+            g_phys, p_dyn, r_fixed, types, island_mask, return_attention=return_intermediates
+        )
+        if return_intermediates:
+            o, p_next, attn = grit_out
+        else:
+            o, p_next = grit_out
+            attn = None
         h_ground = h[:, ground_index : ground_index + 1]
-        h_phys = self.norm(h[:, :ground_index] + o)
-        return torch.cat([h_phys, h_ground], dim=1), p_next
+        pre_norm = h[:, :ground_index] + o
+        h_phys = self.norm(pre_norm)
+        out_h = torch.cat([h_phys, h_ground], dim=1)
+        if return_intermediates:
+            with torch.no_grad():
+                info = {
+                    "g_phys_norm": float(g_phys.norm()),
+                    "o_norm": float(o.norm()),
+                    "h_phys_norm": float(h_phys.norm()),
+                    "pre_norm_norm": float(pre_norm.norm()),
+                    "p_dyn_in_norm": float(p_dyn.norm()),
+                    "p_dyn_out_norm": float(p_next.norm()),
+                    "attention": attn,
+                }
+            return out_h, p_next, info
+        return out_h, p_next

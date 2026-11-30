@@ -1,0 +1,140 @@
+"""Smoke tests for PI-GNN periodic diagnostics + RPE ablation helpers."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from piggn_grit_v10.model import PiGnnGritV10  # noqa: E402
+from piggn_grit_v10.periodic_diagnostics import (  # noqa: E402
+    SCHEMA_TOP_KEYS,
+    fixed_subset_indices,
+    is_periodic_diag_epoch,
+    run_periodic_diagnostics,
+)
+from piggn_grit_v10.rpe import RPE_DIM, RPE_FEATURE_NAMES  # noqa: E402
+from piggn_grit_v10.rpe_ablation import (  # noqa: E402
+    collect_rpe_channel_ablation,
+    format_rpe_effectiveness_diagnostics,
+    pair_encoder_input_weight_norms,
+)
+
+
+def test_fixed_subset_indices_reproducible():
+    a = fixed_subset_indices(1000, 256, seed=0)
+    b = fixed_subset_indices(1000, 256, seed=0)
+    c = fixed_subset_indices(1000, 256, seed=1)
+    assert a.shape == (256,)
+    assert np.array_equal(a, b)
+    assert not np.array_equal(a, c)
+    assert np.all(np.diff(a) >= 0)
+
+
+def test_periodic_diag_cadence():
+    assert is_periodic_diag_epoch(0)
+    assert is_periodic_diag_epoch(1)
+    assert is_periodic_diag_epoch(3)
+    assert is_periodic_diag_epoch(6)
+    assert not is_periodic_diag_epoch(2)
+    assert not is_periodic_diag_epoch(5)
+    assert not is_periodic_diag_epoch(4)
+
+
+def test_rpe_feature_names_match_dim():
+    assert len(RPE_FEATURE_NAMES) == RPE_DIM == 6
+
+
+@pytest.fixture(scope="module")
+def tiny_caches(tmp_path_factory):
+    """Build two tiny GraphTopologyCache-like adapters from case57 if pypower present."""
+    pytest.importorskip("pypower")
+    from piggn_grit_v10.graph import graph_from_matpower_case
+    from pypower.case57 import case57
+    from pypower.runpf import runpf
+
+    mpc, ok = runpf(case57())
+    assert ok
+    g = graph_from_matpower_case(mpc)
+
+    # Minimal fake Split / cache for ablation + periodic smoke.
+    class _Net:
+        def __init__(self, g):
+            self.types = g.types.cpu()
+            self.ybus = g.ybus.cpu()
+            self.branches = []
+
+    class _Split:
+        def __init__(self, g, n=8):
+            self.name = "toy"
+            self.count = n
+            self.networks = [_Net(g)]
+            self.network_index = torch.zeros(n, dtype=torch.long)
+            self.demand_p = torch.zeros(n, g.num_buses)
+            self.demand_q = torch.zeros(n, g.num_buses)
+            self.supply_p = torch.zeros(n, g.num_buses)
+            self.supply_q = torch.zeros(n, g.num_buses)
+            self.voltage = g.target[:, 2].unsqueeze(0).expand(n, -1).contiguous()
+            self.angle = g.target[:, 3].unsqueeze(0).expand(n, -1).contiguous()
+            self.power_p = g.target[:, 0].unsqueeze(0).expand(n, -1).contiguous()
+            self.power_q = g.target[:, 1].unsqueeze(0).expand(n, -1).contiguous()
+            # Vary OP slightly.
+            for i in range(n):
+                self.demand_p[i] = g.x0[:, 0].cpu() * (0.95 + 0.01 * i)
+                self.demand_q[i] = g.x0[:, 1].cpu() * (0.95 + 0.01 * i)
+                self.power_p[i] = g.target[:, 0].cpu()
+                self.power_q[i] = g.target[:, 1].cpu()
+
+    from piggn_grit_v10.task11_data import GraphTopologyCache
+
+    split = _Split(g, n=8)
+    device = torch.device("cpu")
+    cache = GraphTopologyCache(split, device, rpe_norm=None)
+    return cache, cache
+
+
+def test_rpe_ablation_six_channels(tiny_caches):
+    cache, _ = tiny_caches
+    model = PiGnnGritV10()
+    model.eval()
+    indices = np.arange(min(4, cache.split.count), dtype=np.int64)
+    baseline, rows = collect_rpe_channel_ablation(model, cache, indices, eval_batch=2)
+    assert len(rows) == 6
+    assert "pbl_mean" in baseline
+    weights = pair_encoder_input_weight_norms(model)
+    text = format_rpe_effectiveness_diagnostics(weights, baseline, rows)
+    assert "zero-ablation" in text
+    assert "Z_Re" in text
+
+
+def test_periodic_diagnostics_schema(tiny_caches, tmp_path):
+    train_cache, val_cache = tiny_caches
+    model = PiGnnGritV10()
+    scales = {"P": 1.0, "Q": 1.0, "V": 1.0, "theta": 1.0}
+    report = run_periodic_diagnostics(
+        model=model,
+        train_cache=train_cache,
+        val_cache=val_cache,
+        epoch=0,
+        out_dir=tmp_path,
+        scales=scales,
+        lambda_physics=1.0,
+        eval_batch=2,
+        subset_n=4,
+        subset_seed=0,
+    )
+    for key in SCHEMA_TOP_KEYS:
+        assert key in report, f"missing schema key {key}"
+    assert report["weights_unchanged"] is True
+    path = tmp_path / "periodic_diagnostics" / "diagnostics_epoch_000.json"
+    assert path.is_file()
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["epoch"] == 0
+    assert (tmp_path / "periodic_diagnostics" / "diagnostics_history.csv").is_file()
