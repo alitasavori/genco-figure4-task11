@@ -89,6 +89,7 @@ def install_required_packages() -> None:
         ("matplotlib", "matplotlib"),
         ("pyarrow", "pyarrow"),
         ("huggingface_hub", "huggingface_hub"),
+        ("pypower", "pypower"),
     ):
         try:
             importlib.import_module(module)
@@ -98,6 +99,10 @@ def install_required_packages() -> None:
         subprocess.check_call([sys.executable, "-m", "pip", "install", *missing])
     else:
         print("Required packages are already installed.", flush=True)
+    try:
+        importlib.import_module("pypower")
+    except ImportError:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "pypower"])
 
 
 def vendor_data_id(task: str) -> str:
