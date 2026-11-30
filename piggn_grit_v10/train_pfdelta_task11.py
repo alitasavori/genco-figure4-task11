@@ -1,4 +1,4 @@
-"""Train PI-GNN–GRIT v1.0 on PFΔ Task 1.1 IEEE 57 (TPGT-aligned splits and PBL reporting)."""
+"""Train PI-GNN–GRIT v1.0 on PFΔ Task 1.1 IEEE 57 (disjoint train/val, feasible test)."""
 
 from __future__ import annotations
 
@@ -18,14 +18,15 @@ from piggn_grit_v10 import (
     power_physics_loss,
     supervised_loss_components,
 )
+from piggn_grit_v10.rpe import RpeNormStats
 from piggn_grit_v10.task11_data import (
     DEFAULT_LR,
     GraphTopologyCache,
     TEST_CATEGORIES,
     fit_rpe_norm_from_split,
-    load_folder_split,
     load_test_category,
-    load_training_union,
+    load_train_split,
+    load_valid_split,
     parse_data_fraction,
     parse_epochs,
     parse_seeds,
@@ -42,6 +43,46 @@ def set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+def _rpe_norm_state(rpe_norm: RpeNormStats | None) -> dict | None:
+    if rpe_norm is None:
+        return None
+    return {"mean": rpe_norm.mean.tolist(), "std": rpe_norm.std.tolist()}
+
+
+def state_error_report(model: PiGnnGritV10, cache: GraphTopologyCache, max_cases: int = 256) -> dict[str, float]:
+    """Mean abs errors on unknowns (V, θ, PV Q, slack P/Q) over up to ``max_cases``."""
+    from piggn_grit_v10.graph import TYPE_PQ, TYPE_PV, TYPE_SLACK
+    from piggn_grit_v10.losses import angle_wrap_error
+
+    model.eval()
+    n = min(int(cache.split.count), max_cases)
+    acc = {k: 0.0 for k in ("dV", "dtheta", "dQ_pv", "dP_slack", "dQ_slack")}
+    counts = {k: 0 for k in acc}
+    with torch.no_grad():
+        for i in range(n):
+            g = cache.graph_at(i)
+            pred = model(g)
+            types = g.types
+            pq, pv, slack = types == TYPE_PQ, types == TYPE_PV, types == TYPE_SLACK
+            if pq.any():
+                acc["dV"] += (pred[pq, 2] - g.target[pq, 2]).abs().sum().item()
+                acc["dtheta"] += angle_wrap_error(pred[pq, 3], g.target[pq, 3]).abs().sum().item()
+                counts["dV"] += int(pq.sum())
+                counts["dtheta"] += int(pq.sum())
+            if pv.any():
+                acc["dQ_pv"] += (pred[pv, 1] - g.target[pv, 1]).abs().sum().item()
+                acc["dtheta"] += angle_wrap_error(pred[pv, 3], g.target[pv, 3]).abs().sum().item()
+                counts["dQ_pv"] += int(pv.sum())
+                counts["dtheta"] += int(pv.sum())
+            if slack.any():
+                acc["dP_slack"] += (pred[slack, 0] - g.target[slack, 0]).abs().sum().item()
+                acc["dQ_slack"] += (pred[slack, 1] - g.target[slack, 1]).abs().sum().item()
+                counts["dP_slack"] += int(slack.sum())
+                counts["dQ_slack"] += int(slack.sum())
+    model.train()
+    return {k: (acc[k] / counts[k] if counts[k] else float("nan")) for k in acc}
+
+
 def train_one_seed(
     *,
     seed: int,
@@ -54,6 +95,7 @@ def train_one_seed(
     batch_size: int,
     out_dir: Path,
     scales: dict[str, float],
+    rpe_norm: RpeNormStats | None,
 ) -> PiGnnGritV10:
     set_seed(seed)
     cfg = PiGnnGritConfig()
@@ -66,9 +108,8 @@ def train_one_seed(
     for epoch in range(1, epochs + 1):
         np.random.shuffle(order)
         running = 0.0
-        parts_last = None
-        l_phys_last = 0.0
-        # Single-graph forward; batch_size = gradient accumulation over scenarios.
+        sum_pq = sum_pv = sum_sl = sum_phys = 0.0
+        n_steps = 0
         for start in range(0, n_train, batch_size):
             batch_idx = order[start : start + batch_size]
             opt.zero_grad(set_to_none=True)
@@ -81,26 +122,44 @@ def train_one_seed(
                 loss = parts["sup"] + lambda_physics * l_phys
                 (loss / len(batch_idx)).backward()
                 batch_loss += loss.detach().item()
-                parts_last = parts
-                l_phys_last = float(l_phys)
+                sum_pq += float(parts["PQ"])
+                sum_pv += float(parts["PV"])
+                sum_sl += float(parts["Slack"])
+                sum_phys += float(l_phys)
+                n_steps += 1
             opt.step()
             running += batch_loss
 
         if epoch == 1 or epoch % 10 == 0 or epoch == epochs:
             mean_loss = running / max(n_train, 1)
+            inv = 1.0 / max(n_steps, 1)
             if val_cache is not None:
-                val_pbl = split_pbl_report(model, val_cache)["pbl_mean"]
-                pbl_note = f"val_PBL_mean={val_pbl:.6g}"
+                val_stats = split_pbl_report(model, val_cache)
+                pbl_note = (
+                    f"val_PBL mean={val_stats['pbl_mean']:.6g} "
+                    f"max={val_stats['pbl_max']:.6g} p95={val_stats['pbl_p95']:.6g}"
+                )
             else:
-                pbl_note = "val_PBL_mean=n/a"
+                pbl_note = "val_PBL=n/a"
             print(
                 f"seed {seed}  epoch {epoch:3d}/{epochs}  loss={mean_loss:.6g}  "
-                f"{pbl_note}  PQ={float(parts_last['PQ']):.4g} phys={l_phys_last:.4g}",
+                f"L_PQ={sum_pq * inv:.4g} L_PV={sum_pv * inv:.4g} "
+                f"L_slack={sum_sl * inv:.4g} L_phys={sum_phys * inv:.4g}  "
+                f"{pbl_note}",
                 flush=True,
             )
 
     ckpt = out_dir / f"seed_{seed}_last.pt"
-    torch.save({"model": model.state_dict(), "config": cfg, "seed": seed, "epochs": epochs}, ckpt)
+    torch.save(
+        {
+            "model": model.state_dict(),
+            "config": cfg,
+            "seed": seed,
+            "epochs": epochs,
+            "rpe_norm": _rpe_norm_state(rpe_norm),
+        },
+        ckpt,
+    )
     print(f"wrote {ckpt}", flush=True)
     return model
 
@@ -109,7 +168,7 @@ def evaluate_test_categories(
     model: PiGnnGritV10,
     data_root: Path,
     device: torch.device,
-    rpe_norm,
+    rpe_norm: RpeNormStats | None,
 ) -> dict[str, dict[str, float]]:
     rows: dict[str, dict[str, float]] = {}
     for label, split_name, topo, cond in TEST_CATEGORIES:
@@ -117,9 +176,15 @@ def evaluate_test_categories(
         split = load_test_category(data_root, split_name, topo, cond, label.replace("-", "_"))
         cache = GraphTopologyCache(split, device, rpe_norm=rpe_norm)
         stats = split_pbl_report(model, cache)
-        rows[label] = stats
+        err = state_error_report(model, cache)
+        rows[label] = {**stats, **err, "n_scenarios": float(split.count)}
         print(format_pbl_report(stats, prefix=f"PI-GNN–GRIT {label}"), flush=True)
-        print(f"  scenarios={split.count}", flush=True)
+        print(
+            f"  scenarios={split.count}  "
+            f"|dV|={err['dV']:.4g} |dθ|={err['dtheta']:.4g} "
+            f"|dQ_pv|={err['dQ_pv']:.4g} |dP_s|={err['dP_slack']:.4g} |dQ_s|={err['dQ_slack']:.4g}",
+            flush=True,
+        )
     return rows
 
 
@@ -133,7 +198,7 @@ def main() -> None:
     p.add_argument("--data-fraction", type=float, default=None)
     p.add_argument("--batch-size", type=int, default=None, help="Gradient-accumulation batch size")
     p.add_argument("--seeds", type=str, default="", help="Comma-separated seeds (default 0,1,2)")
-    p.add_argument("--rpe-norm", action="store_true", help="Normalize RPE from train topologies")
+    p.add_argument("--rpe-norm", action="store_true", help="Normalize RPE from train topologies only")
     args = p.parse_args()
 
     if args.data_fraction is not None:
@@ -158,25 +223,38 @@ def main() -> None:
     scales = {"P": 1.0, "Q": 1.0, "V": 0.01, "theta": 0.1}
 
     print(
+        "Experiment: PFΔ Task 1.1 — IEEE 57, feasible-only evaluation "
+        f"(DATA_FRACTION={fraction}). Train⊥valid; test N/N-1/N-2 untouched.",
+        flush=True,
+    )
+    print(
         f"device={device}  epochs={epochs}  seeds={seeds}  "
-        f"data_fraction={fraction}  batch_size={batch_size}  "
-        f"lambda_physics={args.lambda_physics}",
+        f"batch_size={batch_size}  lambda_physics={args.lambda_physics}",
         flush=True,
     )
 
     data_root = resolve_data_root()
     print(f"PFΔ data: {data_root}", flush=True)
 
-    train_split = load_training_union(data_root, fraction)
-    print(f"train union: {train_split.count} scenarios ({int(len(train_split.networks))} topologies)", flush=True)
+    train_split = load_train_split(data_root, fraction)
+    val_split = load_valid_split(data_root, fraction)
+    print(
+        f"train N feasible: {train_split.count} scenarios "
+        f"({len(train_split.networks)} topologies)",
+        flush=True,
+    )
+    print(
+        f"valid N feasible: {val_split.count} scenarios "
+        f"({len(val_split.networks)} topologies)  [disjoint from train]",
+        flush=True,
+    )
 
     rpe_norm = fit_rpe_norm_from_split(train_split) if args.rpe_norm else None
+    if rpe_norm is not None:
+        print("RPE normalization: fit on train topologies only; frozen for val/test.", flush=True)
+
     train_cache = GraphTopologyCache(train_split, device, rpe_norm=rpe_norm)
-    val_split = load_folder_split(
-        data_root, "valid", "n", "feasible", name="valid_n", fraction=fraction
-    )
     val_cache = GraphTopologyCache(val_split, device, rpe_norm=rpe_norm)
-    print(f"valid N: {val_split.count} scenarios", flush=True)
 
     all_test_reports: dict[str, dict[str, dict[str, float]]] = {}
     for seed in seeds:
@@ -192,13 +270,27 @@ def main() -> None:
             batch_size=batch_size,
             out_dir=args.out,
             scales=scales,
+            rpe_norm=rpe_norm,
         )
         all_test_reports[str(seed)] = evaluate_test_categories(model, data_root, device, rpe_norm)
 
+    meta = {
+        "experiment": "PFΔ Task 1.1 IEEE 57 feasible-only",
+        "data_fraction": fraction,
+        "epochs": epochs,
+        "seeds": list(seeds),
+        "batch_size": batch_size,
+        "n_train": int(train_split.count),
+        "n_valid": int(val_split.count),
+        "train_valid_disjoint": True,
+        "rpe_norm": bool(rpe_norm),
+        "test": all_test_reports,
+    }
     summary_path = args.out / "pbl_test_summary.json"
-    summary_path.write_text(json.dumps(all_test_reports, indent=2), encoding="utf-8")
-    print(f"\n=== PBL summary (p.u. on {100} MVA base) ===", flush=True)
+    summary_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    print(f"\n=== PBL summary (p.u. on 100 MVA base) ===", flush=True)
     print(f"wrote {summary_path}", flush=True)
+    print(f"n_train={train_split.count}  n_valid={val_split.count}  fraction={fraction}", flush=True)
     header = f"{'category':<8}  " + "  ".join(f"seed{s}_mean" for s in seeds)
     print(header, flush=True)
     for label, _, _, _ in TEST_CATEGORIES:

@@ -3,16 +3,38 @@
 ## Local GNN edges (two features)
 
 - Series edges use branch series admittance from `r, x` only: `[g_series, b_series]`.
-- Line charging and bus shunts are modeled as **shunt-to-ground** edges with aggregated per-bus `[G, B]` in per unit (MATPOWER `GS`/`BS` ÷ `baseMVA`, plus half of each incident branch `BR_B`).
-- **Transformer off-nominal tap and phase shift** are not encoded in GNN edge features. Tap/shift remain in the full `Y_bus` used for spectral RPE and the physics loss.
+- Line charging and bus shunts are modeled as **shunt-to-ground** edges.
+  - MATPOWER path: `GS/BS` ÷ `baseMVA` plus half of each in-service branch `BR_B`.
+  - PFΔ parquet path: Ybus **row sum** (device + charging of in-service branches), so N−1/N−2 drop outaged charging automatically.
+- **Transformer off-nominal tap and phase shift** are not encoded in GNN series features.
+  Correct from-side charging would be `B_line/(2|t|²)`; the local graph remains an accepted approximation.
+  Tap/shift remain in the full `Y_bus` used for spectral RPE and the physics loss.
 
 ## Initialization
 
-- Uses specified loads and scheduled `PG` (no solved `Q_G` in `x0`).
-- Slack \(P^{(0)}\) and \(Q^{(0)}\) balance the **initialized** non-slack \(P^{(0)}, Q^{(0)}\), not post-solve values.
+- Uses specified loads and scheduled `PG`.
+- PQ: `Q⁽⁰⁾ = QG_spec − QD` (fixed reactive generation when present).
+- PV: `Q⁽⁰⁾ = 0` — never uses solved `QG`.
+- Slack `P⁽⁰⁾`, `Q⁽⁰⁾` balance the **initialized** non-slack injections.
 
-## Training
+## Contingency consistency (N / N−1 / N−2)
 
-- Single-graph forwards (no multi-topology batch yet).
-- Dense \(N \times N\) GRIT — practical for IEEE 57, not for 8,500-bus without sparsification.
+For each scenario topology `Network`: local series edges, shunt row-sums, `Y`, spectral RPE, and island mask are built from that same `Network` (not reused from the intact base case).
+
+## Training protocol
+
+- **Train** = `train/n/feasible` only (cut by `DATA_FRACTION`).
+- **Valid** = `valid/n/feasible` only — **disjoint** from train; used for logging / checkpoint selection.
+- **Test** = full feasible `N`, `N−1`, `N−2` (fraction does not shrink test).
+- Close-to-infeasible (C2I / nose) test samples are **excluded** in this baseline.
+- Default `DATA_FRACTION=0.1` is a **10% training-data, feasible-only** PFΔ Task 1.1 experiment — not a full paper reproduction.
+
+## Training / model capacity
+
+- Single-graph forwards with gradient-accumulation `BATCH_SIZE` (no multi-topology dense batch yet).
+- Dense `N×N` GRIT — practical for IEEE 57, not for 8,500-bus without sparsification.
 - Multi-island systems need per-island slack/init; current mask only blocks cross-island attention.
+
+## RPE
+
+- Optional channel-wise normalization is fit on **train topologies only**, saved in the checkpoint, and frozen for val/test.

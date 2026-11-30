@@ -11,10 +11,12 @@ import numpy as np
 import torch
 
 from piggn_grit_v10.graph import (
+    TYPE_PQ,
     PowerFlowGraph,
     build_island_mask,
     initialize_physical_state,
     series_admittance,
+    shunt_from_ybus_row_sum,
     SHUNT_EPS,
 )
 from piggn_grit_v10.metrics import pbl_stats
@@ -104,16 +106,27 @@ def load_folder_split(
     return tpgt.read_split(raw, name, prefix_end=cap)
 
 
-def load_training_union(data_root: Path, fraction: float):
-    """Task 1.1 train = train N feasible ∪ valid N feasible (TPGT convention)."""
-    tpgt = _import_tpgt()
-    train = load_folder_split(
+def load_train_split(data_root: Path, fraction: float):
+    """Training = ``train/n/feasible`` only (disjoint from validation)."""
+    return load_folder_split(
         data_root, "train", "n", "feasible", name="train_n", fraction=fraction
     )
-    valid = load_folder_split(
+
+
+def load_valid_split(data_root: Path, fraction: float):
+    """Validation = ``valid/n/feasible`` only (never mixed into training)."""
+    return load_folder_split(
         data_root, "valid", "n", "feasible", name="valid_n", fraction=fraction
     )
-    return tpgt.merge_splits(train, valid)
+
+
+def load_training_union(data_root: Path, fraction: float):
+    """Deprecated: train∪valid overlaps validation. Prefer ``load_train_split``."""
+    tpgt = _import_tpgt()
+    return tpgt.merge_splits(
+        load_train_split(data_root, fraction),
+        load_valid_split(data_root, fraction),
+    )
 
 
 def load_test_category(data_root: Path, split: str, topology: str, condition: str, label: str):
@@ -168,14 +181,19 @@ class GraphTopologyCache:
         self._static: dict[int, _StaticTopology] = {}
 
     def _build_static(self, network: Network) -> _StaticTopology:
+        """Build G, Y, R from the *same* Network (contingency-consistent)."""
         types_np = network.types.cpu().numpy().astype(np.int64)
         n = int(types_np.shape[0])
         ybus_np = network.ybus.cpu().numpy().astype(np.complex128)
+        # RPE always from this topology's Y (N-1/N-2 ≠ base N).
         rpe_raw = compute_spectral_rpe(ybus_np)
+        if not np.isfinite(rpe_raw).all():
+            raise RuntimeError("non-finite spectral RPE for a topology")
         rpe = self.rpe_norm.apply(rpe_raw) if self.rpe_norm is not None else rpe_raw
         island = build_island_mask(ybus_np)
         ground = n
         edges: list[tuple[int, int, float, float]] = []
+        # In-service series only (outages already dropped from Network.branches).
         if network.branches:
             for i, j, r, x in network.branches:
                 g, b = series_admittance(float(r), float(x))
@@ -183,16 +201,12 @@ class GraphTopologyCache:
                     continue
                 edges.append((int(i), int(j), g, b))
                 edges.append((int(j), int(i), g, b))
-        bs = (
-            network.shunt_b.cpu().numpy()
-            if network.shunt_b is not None
-            else np.zeros(n, dtype=np.float64)
-        )
+        # Shunt = Y row sum → device BS + charging of *in-service* branches only.
+        g_sh, b_sh = shunt_from_ybus_row_sum(ybus_np)
         for i in range(n):
-            if abs(bs[i]) > SHUNT_EPS:
-                bi = float(bs[i])
-                edges.append((i, ground, 0.0, bi))
-                edges.append((ground, i, 0.0, bi))
+            if abs(g_sh[i]) > SHUNT_EPS or abs(b_sh[i]) > SHUNT_EPS:
+                edges.append((i, ground, float(g_sh[i]), float(b_sh[i])))
+                edges.append((ground, i, float(g_sh[i]), float(b_sh[i])))
         if edges:
             ei = np.array([[e[0] for e in edges], [e[1] for e in edges]], dtype=np.int64)
             ea = np.array([[e[2], e[3]] for e in edges], dtype=np.float32)
@@ -219,10 +233,13 @@ class GraphTopologyCache:
         pd = split.demand_p[index].cpu().numpy()
         qd = split.demand_q[index].cpu().numpy()
         pg = split.supply_p[index].cpu().numpy()
+        # supply_q is Qg from parquet; only PQ buses treat it as specified (PV uses 0).
+        qg_all = split.supply_q[index].cpu().numpy()
+        types = static.types.cpu().numpy()
+        qg_spec = np.where(types == TYPE_PQ, qg_all, 0.0)
         vm = split.voltage[index].cpu().numpy()
         va = split.angle[index].cpu().numpy()
-        types = static.types.cpu().numpy()
-        x0 = initialize_physical_state(types, pd, qd, pg, vm, va)
+        x0 = initialize_physical_state(types, pd, qd, pg, vm, va, qg_spec=qg_spec)
         target = np.zeros_like(x0)
         target[:, 0] = split.power_p[index].cpu().numpy()
         target[:, 1] = split.power_q[index].cpu().numpy()

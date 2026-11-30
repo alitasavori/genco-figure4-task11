@@ -159,6 +159,52 @@ def test_slack_q_uses_initialized_pv_q():
     assert abs(x0[0, 1] - 0.5) < 1e-9
 
 
+def test_pq_init_uses_specified_qg():
+    """PQ with fixed reactive generation: Q0 = QG_spec − QD (not −QD alone)."""
+    types = np.array([TYPE_SLACK, TYPE_PQ])
+    pd = np.array([0.0, 0.4])
+    qd = np.array([0.0, 0.2])
+    pg = np.array([0.0, 0.1])
+    qg_spec = np.array([0.0, 0.3])
+    vm = np.ones(2)
+    va = np.zeros(2)
+    x0 = initialize_physical_state(types, pd, qd, pg, vm, va, qg_spec=qg_spec)
+    assert abs(x0[1, 0] - (0.1 - 0.4)) < 1e-9
+    assert abs(x0[1, 1] - (0.3 - 0.2)) < 1e-9
+    # Slack closes initialized injections (not solved targets).
+    assert abs(x0[0, 0] + x0[1, 0]) < 1e-9
+    assert abs(x0[0, 1] + x0[1, 1]) < 1e-9
+
+
+def test_pv_init_ignores_qg_spec():
+    types = np.array([TYPE_SLACK, TYPE_PV])
+    pd = np.zeros(2)
+    qd = np.zeros(2)
+    pg = np.array([0.0, 1.0])
+    qg_spec = np.array([0.0, 0.99])  # would be target leakage if used
+    x0 = initialize_physical_state(types, pd, qd, pg, np.ones(2), np.zeros(2), qg_spec=qg_spec)
+    assert x0[1, 1] == 0.0
+
+
+def test_signed_sqrt_stable_near_zero():
+    from piggn_grit_v10.layers import signed_sqrt
+
+    x = torch.tensor([-1e-20, 0.0, 1e-20], requires_grad=True)
+    y = signed_sqrt(x)
+    assert torch.isfinite(y).all()
+    y.sum().backward()
+    assert torch.isfinite(x.grad).all()
+
+
+def test_shunt_from_ybus_matches_row_sum():
+    from piggn_grit_v10.graph import shunt_from_ybus_row_sum
+
+    y = np.array([[1 + 2j, -0.5j], [-0.5j, 0.5 + 1j]], dtype=np.complex128)
+    g, b = shunt_from_ybus_row_sum(y)
+    assert abs(g[0] - 1.0) < 1e-12
+    assert abs(b[0] - 1.5) < 1e-12
+
+
 def test_supervised_components_sum():
     types = torch.tensor([TYPE_PQ, TYPE_PV, TYPE_SLACK])
     x = torch.randn(3, 4)

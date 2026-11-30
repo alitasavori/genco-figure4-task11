@@ -88,9 +88,17 @@ def initialize_physical_state(
     pg: np.ndarray,
     vm_spec: np.ndarray,
     va_spec: np.ndarray,
+    qg_spec: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Physically motivated ``x0`` without solved reactive power (no ``Q_G`` in initialization)."""
+    """Physically motivated ``x0`` using only specified quantities (no solved unknowns).
+
+    PQ: ``P=Pg-Pd``, ``Q=Qg_spec-Qd`` (``Qg_spec`` is scheduled/fixed reactive generation;
+    never use a PV/slack *solved* Qg for those bus types).
+    PV: ``Q^{(0)}=0`` (Qg unknown). Slack P/Q close the *initialized* non-slack injections.
+    """
     n = len(types)
+    if qg_spec is None:
+        qg_spec = np.zeros(n, dtype=np.float64)
     slack_idx = np.where(types == TYPE_SLACK)[0]
     if len(slack_idx) != 1:
         raise ValueError(f"expected exactly one slack bus, got {len(slack_idx)}")
@@ -103,7 +111,7 @@ def initialize_physical_state(
         t = types[i]
         if t == TYPE_PQ:
             x0[i, 0] = float(pg[i] - pd[i])
-            x0[i, 1] = float(-qd[i])
+            x0[i, 1] = float(qg_spec[i] - qd[i])
             x0[i, 2] = v_s
             x0[i, 3] = th_s
         elif t == TYPE_PV:
@@ -120,6 +128,12 @@ def initialize_physical_state(
     x0[s, 0] = -float(np.sum(x0[mask, 0]))
     x0[s, 1] = -float(np.sum(x0[mask, 1]))
     return x0
+
+
+def shunt_from_ybus_row_sum(ybus: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per-bus shunt ``(G,B)`` as the Ybus row sum (device + in-service line charging)."""
+    row = np.sum(ybus, axis=1)
+    return np.real(row).astype(np.float64), np.imag(row).astype(np.float64)
 
 
 def _aggregate_shunt_admittance(
@@ -182,9 +196,12 @@ def graph_from_matpower_case(
         pg[b] += row[PG] / base_mva
         qg[b] += row[QG] / base_mva
 
+    # Specified Qg for PQ only (PV/Slack Qg in a solved case is unknown / solved — not an input).
+    qg_spec = np.where(types == TYPE_PQ, qg, 0.0)
+
     vm = bus[:, VM]
     va = np.deg2rad(bus[:, VA])
-    x0 = initialize_physical_state(types, pd, qd, pg, vm, va)
+    x0 = initialize_physical_state(types, pd, qd, pg, vm, va, qg_spec=qg_spec)
 
     target = np.zeros_like(x0)
     target[:, 0] = pg - pd
