@@ -66,21 +66,35 @@ def supervised_loss(
     return supervised_loss_components(x_hat, x_star, types, scales)["sup"]
 
 
-def power_physics_loss(x_hat: torch.Tensor, ybus: torch.Tensor) -> torch.Tensor:
-    """Mean squared power residual at every bus (§11.3).
-
-    ``x_hat`` is ``(N, 4)`` or ``(B, N, 4)``; ``ybus`` is ``(N, N)``.
-    """
+def power_residuals(x_hat: torch.Tensor, ybus: torch.Tensor) -> torch.Tensor:
+    """Per-bus ``[ΔP, ΔQ]`` (same complex power balance as PBL). Shape ``(N, 2)`` or ``(B, N, 2)``."""
     y = ybus.to(torch.complex64)
     if x_hat.dim() == 2:
         v = torch.polar(x_hat[:, 2], x_hat[:, 3]).to(torch.complex64)
         i_calc = y @ v
         s_calc = v * i_calc.conj()
         s_hat = torch.complex(x_hat[:, 0], x_hat[:, 1])
-    else:
-        v = torch.polar(x_hat[..., 2], x_hat[..., 3]).to(torch.complex64)
-        i_calc = torch.einsum("nm,bn->bn", y, v)
-        s_calc = v * i_calc.conj()
-        s_hat = torch.complex(x_hat[..., 0], x_hat[..., 1])
+        r = s_hat - s_calc
+        return torch.stack((r.real, r.imag), dim=-1)
+    v = torch.polar(x_hat[..., 2], x_hat[..., 3]).to(torch.complex64)
+    i_calc = torch.einsum("nm,bn->bn", y, v)
+    s_calc = v * i_calc.conj()
+    s_hat = torch.complex(x_hat[..., 0], x_hat[..., 1])
     r = s_hat - s_calc
-    return (r.real.pow(2) + r.imag.pow(2)).mean()
+    return torch.stack((r.real, r.imag), dim=-1)
+
+
+def power_physics_loss(x_hat: torch.Tensor, ybus: torch.Tensor) -> torch.Tensor:
+    """Mean squared power residual at every bus (§11.3) — training penalty (MSE).
+
+    Not the same as reported PBL (mean of ``sqrt(ΔP²+ΔQ²)``). Use
+    ``power_physics_pbl`` to log the TPGT-comparable quantity.
+    """
+    r = power_residuals(x_hat, ybus)
+    return (r[..., 0].pow(2) + r[..., 1].pow(2)).mean()
+
+
+def power_physics_pbl(x_hat: torch.Tensor, ybus: torch.Tensor) -> torch.Tensor:
+    """Mean per-bus ``sqrt(ΔP²+ΔQ²)`` — same aggregation as reported ``val_PBL``."""
+    r = power_residuals(x_hat, ybus)
+    return torch.sqrt(r[..., 0].pow(2) + r[..., 1].pow(2)).mean()

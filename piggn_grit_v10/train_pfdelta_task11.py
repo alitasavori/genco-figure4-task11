@@ -11,7 +11,11 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from piggn_grit_v10.losses import power_physics_loss, supervised_loss_components
+from piggn_grit_v10.losses import (
+    power_physics_loss,
+    power_physics_pbl,
+    supervised_loss_components,
+)
 from piggn_grit_v10.metrics import format_pbl_report
 from piggn_grit_v10.model import PiGnnGritConfig, PiGnnGritV10
 from piggn_grit_v10.rpe import RpeNormStats
@@ -144,7 +148,7 @@ def train_one_seed(
         last_progress = t_ep
         np.random.shuffle(order)
         running = 0.0
-        sum_pq = sum_pv = sum_sl = sum_phys = 0.0
+        sum_pq = sum_pv = sum_sl = sum_phys = sum_pbl = 0.0
         n_steps = 0
         n_seen = 0
         last_step_loss = 0.0
@@ -168,6 +172,7 @@ def train_one_seed(
                 )
                 parts = supervised_loss_components(pred, tb, static.types, scales)
                 l_phys = power_physics_loss(pred, static.ybus)
+                l_pbl = power_physics_pbl(pred, static.ybus)
                 loss = parts["sup"] + lambda_physics * l_phys
                 (loss * (xb.shape[0] / bs_total)).backward()
                 w = int(xb.shape[0])
@@ -176,6 +181,7 @@ def train_one_seed(
                 sum_pv += float(parts["PV"].detach()) * w
                 sum_sl += float(parts["Slack"].detach()) * w
                 sum_phys += float(l_phys.detach()) * w
+                sum_pbl += float(l_pbl.detach()) * w
                 step_loss_acc += float(loss.detach()) * w
             opt.step()
             n_steps += 1
@@ -224,8 +230,8 @@ def train_one_seed(
                 f"seed {seed}  epoch {epoch:3d}/{epochs}  {ep_s:.1f}s/ep  "
                 f"~{remain_min:.0f}m left this seed  loss={mean_loss:.6g}  "
                 f"L_PQ={sum_pq * inv:.4g} L_PV={sum_pv * inv:.4g} "
-                f"L_slack={sum_sl * inv:.4g} L_phys={sum_phys * inv:.4g}  "
-                f"{pbl_note}",
+                f"L_slack={sum_sl * inv:.4g} L_phys(MSE)={sum_phys * inv:.4g} "
+                f"train_PBL={sum_pbl * inv:.4g}  {pbl_note}",
                 flush=True,
             )
             _save_checkpoint(
