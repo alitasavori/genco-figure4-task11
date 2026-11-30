@@ -212,9 +212,43 @@ def _finite_flags(t: torch.Tensor) -> dict[str, float]:
 # ---------------------------------------------------------------------------
 
 
+def _apply_oracle_unknowns(state: torch.Tensor, target: torch.Tensor, types: torch.Tensor) -> torch.Tensor:
+    """x0/pred known slots + ground-truth unknowns (oracle decode)."""
+    out = state.clone()
+    pq, pv, slack = types == TYPE_PQ, types == TYPE_PV, types == TYPE_SLACK
+    if pq.any():
+        out[:, pq, 2] = target[:, pq, 2]
+        out[:, pq, 3] = target[:, pq, 3]
+    if pv.any():
+        out[:, pv, 1] = target[:, pv, 1]
+        out[:, pv, 3] = target[:, pv, 3]
+    if slack.any():
+        out[:, slack, 0] = target[:, slack, 0]
+        out[:, slack, 1] = target[:, slack, 1]
+    return out
+
+
+def _known_slot_max_abs(a: torch.Tensor, b: torch.Tensor, types: torch.Tensor) -> float:
+    """Max |a-b| on specified (known) slots only."""
+    diffs: list[torch.Tensor] = []
+    pq, pv, slack = types == TYPE_PQ, types == TYPE_PV, types == TYPE_SLACK
+    if pq.any():
+        diffs.append((a[:, pq, 0] - b[:, pq, 0]).abs())
+        diffs.append((a[:, pq, 1] - b[:, pq, 1]).abs())
+    if pv.any():
+        diffs.append((a[:, pv, 0] - b[:, pv, 0]).abs())
+        diffs.append((a[:, pv, 2] - b[:, pv, 2]).abs())
+    if slack.any():
+        diffs.append((a[:, slack, 2] - b[:, slack, 2]).abs())
+        diffs.append((a[:, slack, 3] - b[:, slack, 3]).abs())
+    if not diffs:
+        return float("nan")
+    return float(torch.cat([d.reshape(-1) for d in diffs]).max())
+
+
 @torch.no_grad()
 def d1_physical_state(model: PiGnnGritV10, cache: GraphTopologyCache, *, eval_batch: int) -> dict[str, Any]:
-    """GT / x0 / pred PBL; V range; NaN/Inf; known-slot drift."""
+    """GT / x0 / pred / oracle-decoded PBL; V range; NaN/Inf; known-slot drift."""
     # Lazy import avoids circular import via diagnostics_task11 → train_pfdelta.
     from piggn_grit_v10.diagnostics_task11 import evaluate_pred_pbl_by_type, evaluate_state_pbl
 
@@ -222,40 +256,70 @@ def d1_physical_state(model: PiGnnGritV10, cache: GraphTopologyCache, *, eval_ba
     gt = evaluate_state_pbl(cache, which="target", eval_batch=eval_batch)
     x0 = evaluate_state_pbl(cache, which="x0", eval_batch=eval_batch)
     pred = evaluate_pred_pbl_by_type(model, cache, eval_batch=eval_batch, top_k=5)
-    # Spot-check one batch for V / known-slot consistency.
-    order = np.arange(min(cache.split.count, eval_batch))
-    static, x0b, tgt = next(cache.iter_same_topo_batches(order, eval_batch))
-    out = model.forward_batch(
-        x0=x0b,
-        types=static.types,
-        edge_attr=static.edge_attr,
-        edge_index=static.edge_index,
-        spectral_rpe=static.spectral_rpe,
-        island_mask=static.island_mask,
-        ground_index=static.ground_index,
-        num_buses=static.num_buses,
-    )
-    types = static.types
-    pq, pv, slack = types == TYPE_PQ, types == TYPE_PV, types == TYPE_SLACK
+
+    oracle_means: list[float] = []
+    oracle_bus: list[np.ndarray] = []
+    max_known_x0_vs_gt = 0.0
+    max_known_pred_vs_x0 = 0.0
     known_ok = True
-    if pq.any():
-        known_ok = known_ok and bool(torch.allclose(out[:, pq, 0], x0b[:, pq, 0], atol=1e-5))
-        known_ok = known_ok and bool(torch.allclose(out[:, pq, 1], x0b[:, pq, 1], atol=1e-5))
-    if pv.any():
-        known_ok = known_ok and bool(torch.allclose(out[:, pv, 0], x0b[:, pv, 0], atol=1e-5))
-        known_ok = known_ok and bool(torch.allclose(out[:, pv, 2], x0b[:, pv, 2], atol=1e-5))
-    if slack.any():
-        known_ok = known_ok and bool(torch.allclose(out[:, slack, 2], x0b[:, slack, 2], atol=1e-5))
-        known_ok = known_ok and bool(torch.allclose(out[:, slack, 3], x0b[:, slack, 3], atol=1e-5))
+    v_pred_chunks: list[np.ndarray] = []
+    v_tgt_chunks: list[np.ndarray] = []
+    finite = {"n_nan": 0.0, "n_inf": 0.0, "all_finite": True}
+
+    for static, x0b, tgt in cache.iter_same_topo_batches(np.arange(cache.split.count), eval_batch):
+        out = model.forward_batch(
+            x0=x0b,
+            types=static.types,
+            edge_attr=static.edge_attr,
+            edge_index=static.edge_index,
+            spectral_rpe=static.spectral_rpe,
+            island_mask=static.island_mask,
+            ground_index=static.ground_index,
+            num_buses=static.num_buses,
+        )
+        oracle = _apply_oracle_unknowns(x0b, tgt, static.types)
+        per = pbl_per_bus(nodal_power_residual(oracle, static.ybus))
+        oracle_means.extend(per.mean(dim=-1).tolist())
+        oracle_bus.append(per.reshape(-1).cpu().numpy())
+        max_known_x0_vs_gt = max(max_known_x0_vs_gt, _known_slot_max_abs(x0b, tgt, static.types))
+        max_known_pred_vs_x0 = max(max_known_pred_vs_x0, _known_slot_max_abs(out, x0b, static.types))
+        types = static.types
+        pq, pv, slack = types == TYPE_PQ, types == TYPE_PV, types == TYPE_SLACK
+        if pq.any():
+            known_ok = known_ok and bool(torch.allclose(out[:, pq, 0], x0b[:, pq, 0], atol=1e-5))
+            known_ok = known_ok and bool(torch.allclose(out[:, pq, 1], x0b[:, pq, 1], atol=1e-5))
+        if pv.any():
+            known_ok = known_ok and bool(torch.allclose(out[:, pv, 0], x0b[:, pv, 0], atol=1e-5))
+            known_ok = known_ok and bool(torch.allclose(out[:, pv, 2], x0b[:, pv, 2], atol=1e-5))
+        if slack.any():
+            known_ok = known_ok and bool(torch.allclose(out[:, slack, 2], x0b[:, slack, 2], atol=1e-5))
+            known_ok = known_ok and bool(torch.allclose(out[:, slack, 3], x0b[:, slack, 3], atol=1e-5))
+        v_pred_chunks.append(out[:, :, 2].reshape(-1).cpu().numpy())
+        v_tgt_chunks.append(tgt[:, :, 2].reshape(-1).cpu().numpy())
+        flags = _finite_flags(out)
+        finite["n_nan"] += flags["n_nan"]
+        finite["n_inf"] += flags["n_inf"]
+        finite["all_finite"] = bool(finite["all_finite"] and flags["all_finite"])
+
+    flat_or = np.concatenate(oracle_bus) if oracle_bus else np.array([], dtype=np.float64)
+    oracle_pbl = {
+        "pbl_mean": float(np.mean(oracle_means)) if oracle_means else float("nan"),
+        "pbl_max": float(flat_or.max()) if flat_or.size else float("nan"),
+        "pbl_p95": float(np.quantile(flat_or, 0.95)) if flat_or.size else float("nan"),
+        "n_scenarios": float(len(oracle_means)),
+    }
     return {
         "gt_pbl": gt,
         "x0_pbl": x0,
         "pred_pbl": pred["overall"],
+        "oracle_decoded_pbl": oracle_pbl,
         "pred_by_type": pred.get("by_type", {}),
-        "V_pred": _summarize(out[:, :, 2].reshape(-1).cpu().numpy()),
-        "V_target": _summarize(tgt[:, :, 2].reshape(-1).cpu().numpy()),
-        "finite_pred": _finite_flags(out),
+        "V_pred": _summarize(np.concatenate(v_pred_chunks) if v_pred_chunks else np.array([])),
+        "V_target": _summarize(np.concatenate(v_tgt_chunks) if v_tgt_chunks else np.array([])),
+        "finite_pred": finite,
         "known_slots_match_x0": known_ok,
+        "max_abs_known_x0_vs_gt": float(max_known_x0_vs_gt),
+        "max_abs_known_pred_vs_x0": float(max_known_pred_vs_x0),
     }
 
 
@@ -297,7 +361,26 @@ def d2_batch_physics(
                 )
             )
         stacked = torch.cat(singles, dim=0)
-        max_diff = float((batched - stacked).abs().max())
+        abs_err = (batched - stacked).abs()
+        max_diff = float(abs_err.max())
+        denom = float(stacked.norm().clamp_min(1e-12))
+        rel_l2 = float(abs_err.reshape(-1).norm() / denom)
+        # Ordering: reverse batch order → outputs should reverse correspondingly.
+        order_ok = True
+        order_max = float("nan")
+        if int(x0b.shape[0]) >= 2:
+            rev = model.forward_batch(
+                x0=x0b.flip(0),
+                types=static.types,
+                edge_attr=static.edge_attr,
+                edge_index=static.edge_index,
+                spectral_rpe=static.spectral_rpe,
+                island_mask=static.island_mask,
+                ground_index=static.ground_index,
+                num_buses=static.num_buses,
+            )
+            order_max = float((rev.flip(0) - batched).abs().max())
+            order_ok = order_max < 1e-5
     from piggn_grit_v10.diagnostics_task11 import train_eval_physics_consistency
 
     phys = train_eval_physics_consistency(model, cache, scenario_index=0)
@@ -305,8 +388,14 @@ def d2_batch_physics(
         model.train()
     return {
         "single_vs_batch_max_abs_diff": max_diff,
+        "single_vs_batch_rel_l2": rel_l2,
         "single_vs_batch_ok": max_diff < 1e-5,
+        "order_invariance_max_abs_diff": order_max,
+        "order_invariance_ok": order_ok,
         "physics_consistency": phys,
+        "NOT_COMPUTED": [
+            "cross-scenario batch isolation (mutate other OPs, check selected OP unchanged)",
+        ],
     }
 
 
@@ -843,17 +932,28 @@ def _linear_topo_baseline(train_cache: GraphTopologyCache, eval_cache: GraphTopo
 def d13_oracle_residual(model: PiGnnGritV10, cache: GraphTopologyCache, *, eval_batch: int) -> dict[str, Any]:
     """Replace predicted unknown groups with GT; measure ΔPBL / Δphys MSE."""
     model.eval()
-    groups = {
-        "all_pred": None,
-        "oracle_PQ": "PQ",
-        "oracle_PV": "PV",
-        "oracle_Slack": "Slack",
-        "oracle_all_unknowns": "ALL",
-    }
-    results = {}
-    for name, which in groups.items():
-        pbls = []
-        phys = []
+    # (name, list of (type_code_or_None, col) ; None type = all buses for that col)
+    # type_code uses TYPE_* ; "ALL_UNK" special for every unknown slot.
+    groups: list[tuple[str, Any]] = [
+        ("all_pred", None),
+        ("oracle_PQ_V", [(TYPE_PQ, 2)]),
+        ("oracle_PQ_theta", [(TYPE_PQ, 3)]),
+        ("oracle_PV_theta", [(TYPE_PV, 3)]),
+        ("oracle_PV_Q", [(TYPE_PV, 1)]),
+        ("oracle_Slack_P", [(TYPE_SLACK, 0)]),
+        ("oracle_Slack_Q", [(TYPE_SLACK, 1)]),
+        ("oracle_all_V", [(TYPE_PQ, 2), (TYPE_PV, 2), (TYPE_SLACK, 2)]),  # PV/Slack V are known; no-op ok
+        ("oracle_all_powers", [(TYPE_PQ, 0), (TYPE_PQ, 1), (TYPE_PV, 0), (TYPE_PV, 1), (TYPE_SLACK, 0), (TYPE_SLACK, 1)]),
+        ("oracle_all_unknowns", "ALL_UNK"),
+        # Coarse type groups (kept for CSV continuity).
+        ("oracle_PQ", [(TYPE_PQ, 2), (TYPE_PQ, 3)]),
+        ("oracle_PV", [(TYPE_PV, 1), (TYPE_PV, 3)]),
+        ("oracle_Slack", [(TYPE_SLACK, 0), (TYPE_SLACK, 1)]),
+    ]
+    results: dict[str, Any] = {}
+    for name, which in groups:
+        pbls: list[float] = []
+        phys: list[float] = []
         for static, x0, target in cache.iter_same_topo_batches(np.arange(cache.split.count), eval_batch):
             pred = model.forward_batch(
                 x0=x0,
@@ -867,21 +967,13 @@ def d13_oracle_residual(model: PiGnnGritV10, cache: GraphTopologyCache, *, eval_
             )
             state = pred.clone()
             types = static.types
-            if which == "PQ" or which == "ALL":
-                m = types == TYPE_PQ
-                if m.any():
-                    state[:, m, 2] = target[:, m, 2]
-                    state[:, m, 3] = target[:, m, 3]
-            if which == "PV" or which == "ALL":
-                m = types == TYPE_PV
-                if m.any():
-                    state[:, m, 1] = target[:, m, 1]
-                    state[:, m, 3] = target[:, m, 3]
-            if which == "Slack" or which == "ALL":
-                m = types == TYPE_SLACK
-                if m.any():
-                    state[:, m, 0] = target[:, m, 0]
-                    state[:, m, 1] = target[:, m, 1]
+            if which == "ALL_UNK":
+                state = _apply_oracle_unknowns(pred, target, types)
+            elif which is not None:
+                for tcode, col in which:
+                    m = types == tcode
+                    if m.any():
+                        state[:, m, col] = target[:, m, col]
             per = pbl_per_bus(nodal_power_residual(state, static.ybus))
             pbls.extend(per.mean(dim=-1).tolist())
             phys.append(float(power_physics_loss(state, static.ybus)))
@@ -890,17 +982,542 @@ def d13_oracle_residual(model: PiGnnGritV10, cache: GraphTopologyCache, *, eval_
             "L_phys_mse": float(np.mean(phys)) if phys else float("nan"),
         }
     base = results["all_pred"]["pbl_mean"]
-    for name, row in results.items():
+    base_phys = results["all_pred"]["L_phys_mse"]
+    for _name, row in results.items():
         row["delta_pbl_vs_pred"] = float(row["pbl_mean"] - base) if np.isfinite(base) else float("nan")
-        row["delta_phys_vs_pred"] = float(
-            row["L_phys_mse"] - results["all_pred"]["L_phys_mse"]
-        ) if np.isfinite(results["all_pred"]["L_phys_mse"]) else float("nan")
+        row["delta_phys_vs_pred"] = (
+            float(row["L_phys_mse"] - base_phys) if np.isfinite(base_phys) else float("nan")
+        )
     return results
 
 
 # ---------------------------------------------------------------------------
-# Orchestration / IO
+# Human-readable Colab / training-log report
 # ---------------------------------------------------------------------------
+
+
+def _fmt(v: Any, *, digits: int = 4) -> str:
+    if v is None:
+        return "None"
+    if isinstance(v, bool):
+        return "True" if v else "False"
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return str(v)
+    if not np.isfinite(f):
+        return "nan"
+    return f"{f:.{digits}g}"
+
+
+def _pbl_brief(stats: Any) -> str:
+    if not isinstance(stats, dict):
+        return "NOT COMPUTED"
+    return (
+        f"mean={_fmt(stats.get('pbl_mean'))}  "
+        f"max={_fmt(stats.get('pbl_max'))}  "
+        f"p95={_fmt(stats.get('pbl_p95'))}"
+    )
+
+
+def _summ_brief(stats: Any, keys: tuple[str, ...] = ("mean", "median", "p95", "max")) -> str:
+    if not isinstance(stats, dict):
+        return "NOT COMPUTED"
+    parts = [f"{k}={_fmt(stats.get(k))}" for k in keys if k in stats]
+    if "n" in stats:
+        parts.append(f"n={_fmt(stats.get('n'), digits=0)}")
+    return "  ".join(parts) if parts else "NOT COMPUTED"
+
+
+def _section(title: str) -> str:
+    return f"=== {title} ==="
+
+
+def _split_block(report: dict[str, Any], key: str) -> dict[str, Any]:
+    block = report.get(key)
+    if not isinstance(block, dict):
+        return {}
+    return block
+
+
+def format_periodic_diagnostics_report(report: dict[str, Any]) -> str:
+    """ASCII-safe, sectioned D1–D13 dump for Colab stdout (numbers, not just paths)."""
+    lines: list[str] = []
+    ep = report.get("epoch", "?")
+    proto = report.get("protocol") or {}
+    lines.append(
+        f"=== Periodic diagnostics epoch {ep} "
+        f"(train_n={proto.get('n_train')} valid_n={proto.get('n_valid')} "
+        f"lambda={_fmt(proto.get('lambda_physics'))}) ==="
+    )
+    lines.append(
+        f"  weights_unchanged={report.get('weights_unchanged')}  "
+        f"weight_max_abs_delta={_fmt(report.get('weight_max_abs_delta'))}"
+    )
+    if report.get("error"):
+        lines.append(f"  ERROR during compute: {report['error']}")
+
+    # ---- D1 ----
+    lines.append(_section("(D1) Physical state and decoder consistency"))
+    d1 = _split_block(report, "D1")
+    if not d1:
+        lines.append("  NOT COMPUTED: entire D1 block missing")
+    else:
+        for split in ("train", "valid"):
+            s = d1.get(split) or {}
+            if not s:
+                lines.append(f"  [{split}] NOT COMPUTED")
+                continue
+            lines.append(f"  [{split}]")
+            lines.append(f"    GT PBL:     {_pbl_brief(s.get('gt_pbl'))}")
+            lines.append(f"    x0 PBL:     {_pbl_brief(s.get('x0_pbl'))}")
+            lines.append(f"    pred PBL:   {_pbl_brief(s.get('pred_pbl'))}")
+            ora = s.get("oracle_decoded_pbl")
+            lines.append(
+                f"    oracle PBL: {_pbl_brief(ora)}"
+                if ora is not None
+                else "    oracle PBL: NOT COMPUTED"
+            )
+            lines.append(
+                f"    known_slots_match_x0={s.get('known_slots_match_x0')}  "
+                f"max|known x0-GT|={_fmt(s.get('max_abs_known_x0_vs_gt'))}  "
+                f"max|known pred-x0|={_fmt(s.get('max_abs_known_pred_vs_x0'))}"
+            )
+            vp = s.get("V_pred") or {}
+            lines.append(f"    V_pred min/max={_fmt(vp.get('min'))}/{_fmt(vp.get('max'))}")
+            fin = s.get("finite_pred") or {}
+            lines.append(
+                f"    finite: all_finite={fin.get('all_finite')}  "
+                f"n_nan={_fmt(fin.get('n_nan'), digits=0)}  n_inf={_fmt(fin.get('n_inf'), digits=0)}"
+            )
+            by_t = s.get("pred_by_type") or {}
+            if by_t:
+                bits = [f"{k}:{_fmt((v or {}).get('pbl_mean'))}" for k, v in by_t.items()]
+                lines.append(f"    pred PBL by type: {', '.join(bits)}")
+
+    # ---- D2 ----
+    lines.append(_section("(D2) Batched forward and physics consistency"))
+    d2 = _split_block(report, "D2")
+    if not d2:
+        lines.append("  NOT COMPUTED: entire D2 block missing")
+    else:
+        for split in ("train", "valid"):
+            s = d2.get(split) or {}
+            if not s:
+                lines.append(f"  [{split}] NOT COMPUTED")
+                continue
+            lines.append(
+                f"  [{split}] single_vs_batch max_abs={_fmt(s.get('single_vs_batch_max_abs_diff'))}  "
+                f"rel_L2={_fmt(s.get('single_vs_batch_rel_l2'))}  ok={s.get('single_vs_batch_ok')}"
+            )
+            lines.append(
+                f"         order_invariance max_abs={_fmt(s.get('order_invariance_max_abs_diff'))}  "
+                f"ok={s.get('order_invariance_ok')}"
+            )
+            phys = s.get("physics_consistency") or {}
+            onp = (phys.get("on_prediction") or {}) if isinstance(phys, dict) else {}
+            lines.append(
+                f"         phys: L_phys_train={_fmt(onp.get('L_phys_training_mse'))}  "
+                f"L_phys_eval_mean_pbl_sq={_fmt(onp.get('L_phys_eval_mean_pbl_sq'))}  "
+                f"PBL_train={_fmt(onp.get('train_PBL_mean_L2'))}  "
+                f"PBL_eval={_fmt(onp.get('eval_PBL_mean_L2'))}  "
+                f"match={onp.get('pass_L_phys_match')}"
+            )
+            for note in s.get("NOT_COMPUTED") or []:
+                lines.append(f"         NOT COMPUTED: {note}")
+
+    # ---- D3 ----
+    lines.append(_section("(D3) Physical prediction accuracy"))
+    d3 = _split_block(report, "D3")
+    if not d3:
+        lines.append("  NOT COMPUTED: entire D3 block missing")
+    else:
+        for split in ("train", "valid"):
+            s = d3.get(split) or {}
+            if not s:
+                lines.append(f"  [{split}] NOT COMPUTED")
+                continue
+            lines.append(f"  [{split}] scales={s.get('scales')}")
+            sup = (s.get("supervised") or {}).get("supervised_scaled_mean_over_batches") or {}
+            if sup:
+                lines.append(
+                    f"    L_sup parts: PQ={_fmt(sup.get('PQ'))} PV={_fmt(sup.get('PV'))} "
+                    f"Slack={_fmt(sup.get('Slack'))} total={_fmt(sup.get('sup'))}"
+                )
+            lines.append("    pred errors (mae / rmse / bias / max_abs / nmse):")
+            for var, st in (s.get("pred_errors") or {}).items():
+                lines.append(
+                    f"      {var:12s}  mae={_fmt(st.get('mae'))}  rmse={_fmt(st.get('rmse'))}  "
+                    f"bias={_fmt(st.get('bias'))}  max={_fmt(st.get('max_abs'))}  nmse={_fmt(st.get('nmse'))}"
+                )
+            lines.append("    x0 errors (mae / rmse / bias / nmse):")
+            for var, st in (s.get("x0_errors") or {}).items():
+                lines.append(
+                    f"      {var:12s}  mae={_fmt(st.get('mae'))}  rmse={_fmt(st.get('rmse'))}  "
+                    f"bias={_fmt(st.get('bias'))}  nmse={_fmt(st.get('nmse'))}"
+                )
+
+    # ---- D4 ----
+    lines.append(_section("(D4) Operating-point responsiveness"))
+    d4 = _split_block(report, "D4")
+    if not d4:
+        lines.append("  NOT COMPUTED: entire D4 block missing")
+    else:
+        for split in ("train", "valid"):
+            s = d4.get(split) or {}
+            if not s or s.get("skipped"):
+                lines.append(
+                    f"  [{split}] NOT COMPUTED"
+                    + (f" ({s.get('reason')})" if s.get("reason") else "")
+                )
+                continue
+            g = s.get("gamma_all_unknowns") or {}
+            c = s.get("pearson_corr_all_unknowns") or {}
+            lines.append(
+                f"  [{split}] gamma median/p10/p90="
+                f"{_fmt(g.get('median'))}/{_fmt(g.get('p10'))}/{_fmt(g.get('p90'))}  "
+                f"corr median/p10/p90="
+                f"{_fmt(c.get('median'))}/{_fmt(c.get('p10'))}/{_fmt(c.get('p90'))}  "
+                f"avg_solution_suspicion={s.get('suspicion_average_solution')}"
+            )
+            for ukey, urow in (s.get("per_unknown") or {}).items():
+                if not isinstance(urow, dict) or urow.get("skipped"):
+                    continue
+                gg, cc = urow.get("gamma") or {}, urow.get("pearson_corr") or {}
+                lines.append(
+                    f"    {ukey}: gamma_med={_fmt(gg.get('median'))}  "
+                    f"corr_med={_fmt(cc.get('median'))}  "
+                    f"frac_corr_nan={_fmt(urow.get('frac_corr_nan'))}"
+                )
+            lines.append(
+                "    NOT COMPUTED: std of corrections; corr of corrections; "
+                "per-bus R^2 vs train-mean baseline; near-constant target count (beyond frac_corr_nan)"
+            )
+
+    # ---- D5 ----
+    lines.append(_section("(D5) Supervised and physics gradient interaction"))
+    d5 = _split_block(report, "D5")
+    if not d5:
+        lines.append("  NOT COMPUTED: entire D5 block missing")
+    else:
+        for split in ("train", "valid"):
+            s = d5.get(split) or {}
+            if not s:
+                lines.append(f"  [{split}] NOT COMPUTED")
+                continue
+            gd = s.get("gradient_diagnostics") or {}
+            gn = gd.get("grad_norms") or {}
+            lam = float(gd.get("lambda_physics", proto.get("lambda_physics") or 1.0) or 1.0)
+            ratio = gn.get("ratio_phys_over_sup")
+            weighted = (lam * float(ratio)) if ratio is not None and np.isfinite(float(ratio)) else float("nan")
+            lines.append(
+                f"  [{split}] ||g_sup||={_fmt(gn.get('supervised'))}  "
+                f"||g_phys||={_fmt(gn.get('physics_mse'))}  "
+                f"||g_comb||={_fmt(gn.get('combined_full_batch'))}  "
+                f"cos(sup,phys)={_fmt(gd.get('grad_cosine_sup_vs_phys'))}"
+            )
+            lines.append(
+                f"         ||g_phys||/||g_sup||={_fmt(ratio)}  "
+                f"lambda*ratio={_fmt(weighted)}  "
+                f"param_norm={_fmt(s.get('param_norm'))}  "
+                f"update_norm_proxy(lr*||g||)={_fmt(s.get('update_norm_proxy'))}"
+            )
+            loss_b = gd.get("loss_batch_mean") or {}
+            lines.append(
+                f"         L_PQ={_fmt(loss_b.get('L_PQ'))} L_PV={_fmt(loss_b.get('L_PV'))} "
+                f"L_Slack={_fmt(loss_b.get('L_Slack'))} (loss values; NOT separate type grads)"
+            )
+            mods = s.get("grad_norm_by_module") or {}
+            if mods:
+                lines.append("         grad_norm by module:")
+                for mname, gnorm in mods.items():
+                    lines.append(f"           {mname:12s}  {_fmt(gnorm)}")
+            lines.append(
+                "         NOT COMPUTED: separate g_PQ/g_PV/g_Slack parameter grads; "
+                "multi-batch gradient interaction stats; true AdamW update norm"
+            )
+
+    # ---- D6 ----
+    lines.append(_section("(D6) Layer-wise gradient propagation"))
+    d6 = _split_block(report, "D6")
+    if not d6:
+        lines.append("  NOT COMPUTED: entire D6 block missing")
+    else:
+        for split in ("train", "valid"):
+            s = d6.get(split) or {}
+            if not s:
+                lines.append(f"  [{split}] NOT COMPUTED")
+                continue
+            counts = s.get("status_counts") or {}
+            lines.append(f"  [{split}] status_counts={counts}")
+            rows = s.get("param_rows") or []
+            # Compact: show non-active params + top-5 active by grad_norm.
+            inactive = [r for r in rows if r.get("status") != "active"]
+            active = sorted(
+                [r for r in rows if r.get("status") == "active"],
+                key=lambda r: -float(r.get("grad_norm") or 0),
+            )[:8]
+            if inactive:
+                lines.append(f"    non-active params ({len(inactive)}):")
+                for r in inactive[:12]:
+                    lines.append(
+                        f"      {r.get('status'):24s}  {_fmt(r.get('grad_norm'))}  {r.get('name')}"
+                    )
+                if len(inactive) > 12:
+                    lines.append(f"      ... +{len(inactive) - 12} more")
+            lines.append("    top active grad_norms:")
+            for r in active:
+                lines.append(f"      {_fmt(r.get('grad_norm')):>10s}  {r.get('name')}")
+            lines.append(
+                "    NOT COMPUTED: typed GRIT projections per type-pair; "
+                "Message/Update MLP split; relative grad; max|grad|; zero/nonfinite fractions per module"
+            )
+
+    # ---- D7 ----
+    lines.append(_section("(D7) Layer-wise OP information propagation"))
+    d7 = _split_block(report, "D7")
+    if not d7:
+        lines.append("  NOT COMPUTED: entire D7 block missing")
+    else:
+        for split in ("train", "valid"):
+            s = d7.get(split) or {}
+            if not s:
+                lines.append(f"  [{split}] NOT COMPUTED")
+                continue
+            if s.get("skipped"):
+                lines.append(f"  [{split}] skipped: {s.get('reason')}")
+                continue
+            lines.append(
+                f"  [{split}] pred_op_diff={_fmt(s.get('pred_op_diff'))}  "
+                f"pred_pert_diff={_fmt(s.get('pred_pert_diff'))}"
+            )
+            for row in s.get("layer_perturbation") or []:
+                lines.append(
+                    f"    L{row.get('layer')}: h_norm {_fmt(row.get('h_phys_norm_base'))} -> "
+                    f"{_fmt(row.get('h_phys_norm_pert'))}  "
+                    f"|dh|={_fmt(row.get('abs_h_norm_delta'))}  "
+                    f"o_norm {_fmt(row.get('o_norm_base'))}/{_fmt(row.get('o_norm_pert'))}"
+                )
+            lines.append(
+                "    NOT COMPUTED: per-tensor mean/std; relative Frobenius; "
+                "cosine between OPs; across-OP variance; effective rank; "
+                "full capture points (raw/enc/MPNN msg/MPNN out/GRIT/pre-LN/post-LN/pair/decoder)"
+            )
+
+    # ---- D8 ----
+    lines.append(_section("(D8) GRIT attention diagnostics"))
+    d8 = _split_block(report, "D8")
+    if not d8:
+        lines.append("  NOT COMPUTED: entire D8 block missing")
+    else:
+        for split in ("train", "valid"):
+            s = d8.get(split) or {}
+            layers = (s or {}).get("layers") or []
+            if not layers:
+                lines.append(f"  [{split}] NOT COMPUTED")
+                continue
+            lines.append(f"  [{split}]")
+            for row in layers:
+                lines.append(
+                    f"    L{row.get('layer')}: alpha_mean={_fmt(row.get('alpha_mean'))}  "
+                    f"alpha_max={_fmt(row.get('alpha_max'))}  "
+                    f"entropy={_fmt(row.get('entropy_mean'))}  "
+                    f"row_sum={_fmt(row.get('row_sum_mean'))}  "
+                    f"n_nan_alpha={_fmt(row.get('n_nan_alpha'), digits=0)}"
+                )
+            lines.append(
+                "    NOT COMPUTED: per-head logits min/max/mean/std; effective attended buses; "
+                "mass by sender type / self / 1-hop / distant; OP variation; head similarity; "
+                "by receiving bus type; masked-pair zero-mass proof"
+            )
+
+    # ---- D9 ----
+    lines.append(_section("(D9) RPE and dynamic pair dominance"))
+    d9 = _split_block(report, "D9")
+    if not d9:
+        lines.append("  NOT COMPUTED: entire D9 block missing")
+    else:
+        for split in ("train", "valid"):
+            s = d9.get(split) or {}
+            if not s:
+                lines.append(f"  [{split}] NOT COMPUTED")
+                continue
+            lines.append(
+                f"  [{split}] r_fixed_norm={_fmt(s.get('r_fixed_norm'))}  "
+                f"pred_op_mean_abs_diff={_fmt(s.get('pred_op_mean_abs_diff'))}  "
+                f"n_ops={s.get('n_ops')}"
+            )
+            corr = s.get("ybus_recompute_channel_corr") or []
+            if corr:
+                corr_s = ", ".join(f"{_fmt(c)}" for c in corr)
+                lines.append(f"    Ybus-recompute channel corr: [{corr_s}]")
+            for ch in s.get("channel_stats") or []:
+                lines.append(
+                    f"    {ch.get('name', '?'):12s}  mean={_fmt(ch.get('mean'))}  "
+                    f"std={_fmt(ch.get('std'))}  min={_fmt(ch.get('min'))}  max={_fmt(ch.get('max'))}"
+                )
+            for row in s.get("layer_pair_dominance") or []:
+                lines.append(
+                    f"    L{row.get('layer')}: p_in={_fmt(row.get('p_dyn_in_norm'))}  "
+                    f"p_out={_fmt(row.get('p_dyn_out_norm'))}  "
+                    f"r={_fmt(row.get('r_fixed_norm'))}  "
+                    f"delta_p={_fmt(row.get('delta_p_norm'))}  "
+                    f"p/r={_fmt(row.get('p_over_r_ratio'))}"
+                )
+            lines.append(
+                "    NOT COMPUTED: Q/K/V norms; multiplicative/additive modulation norms; "
+                "signed-sqrt interaction; ReLU inactive fraction; fixed-vs-dynamic pair projection split"
+            )
+
+    # ---- D10 ----
+    lines.append(_section("(D10) Residual connection and LayerNorm"))
+    d10 = _split_block(report, "D10")
+    if not d10:
+        lines.append("  NOT COMPUTED: entire D10 block missing")
+    else:
+        for split in ("train", "valid"):
+            s = d10.get(split) or {}
+            layers = (s or {}).get("layers") or []
+            if not layers:
+                lines.append(f"  [{split}] NOT COMPUTED")
+                continue
+            lines.append(f"  [{split}]")
+            for row in layers:
+                lines.append(
+                    f"    L{row.get('layer')}: pre_LN={_fmt(row.get('pre_norm_norm'))}  "
+                    f"post_LN={_fmt(row.get('post_norm_norm'))}  "
+                    f"o={_fmt(row.get('residual_o_norm'))}  "
+                    f"o/pre={_fmt(row.get('o_over_pre'))}"
+                )
+            lines.append(
+                "    NOT COMPUTED: separate H-input vs MPNN-G norms; cos(H,O); "
+                "across-OP variation pre/post LN; dynamic pair LN analysis"
+            )
+
+    # ---- D11 ----
+    lines.append(_section("(D11) Physical residual distribution"))
+    d11 = _split_block(report, "D11")
+    if not d11:
+        lines.append("  NOT COMPUTED: entire D11 block missing")
+    else:
+        for split in ("train", "valid"):
+            s = d11.get(split) or {}
+            if not s:
+                lines.append(f"  [{split}] NOT COMPUTED")
+                continue
+            lines.append(f"  [{split}] PBL {_pbl_brief(s.get('pbl'))}")
+            by_t = s.get("by_type") or {}
+            if by_t:
+                bits = [f"{k}:{_fmt((v or {}).get('pbl_mean'))}" for k, v in by_t.items()]
+                lines.append(f"    by type: {', '.join(bits)}")
+            lines.append(f"    dP: {_summ_brief(s.get('dP'))}")
+            lines.append(f"    dQ: {_summ_brief(s.get('dQ'))}")
+            lines.append(f"    mse_concentration_mean={_fmt(s.get('mse_concentration_mean'))}")
+            worst = s.get("worst_buses") or []
+            if worst:
+                lines.append("    worst buses (top):")
+                for row in worst[:10]:
+                    lines.append(
+                        f"      bus={row.get('bus')} type={row.get('type')}  "
+                        f"pbl={_fmt(row.get('pbl'))}  dP={_fmt(row.get('dP'))}  dQ={_fmt(row.get('dQ'))}"
+                    )
+            lines.append(
+                "    NOT COMPUTED: p99 PBL; V/power prediction errors on worst buses; "
+                "% physics MSE from worst 1/5/10 buses (mse_concentration_mean is a proxy)"
+            )
+
+    # ---- D12 ----
+    lines.append(_section("(D12) Statistical baseline comparison"))
+    d12 = _split_block(report, "D12")
+    if not d12:
+        lines.append("  NOT COMPUTED: entire D12 block missing")
+    else:
+        for split in ("train", "valid"):
+            s = d12.get(split) or {}
+            if not s:
+                lines.append(f"  [{split}] NOT COMPUTED")
+                continue
+            lines.append(f"  [{split}]")
+            lines.append(f"    model pred PBL: {_pbl_brief(s.get('pred_pbl'))}")
+            lines.append(f"    x0 PBL:         {_pbl_brief(s.get('x0_pbl'))}")
+            mc = s.get("mean_correction") or {}
+            if mc.get("skipped"):
+                lines.append(f"    mean_correction: skipped ({mc.get('reason')})")
+            else:
+                # mean_correction returns train_N / valid_N nested.
+                for label in ("valid_N", "train_N"):
+                    ev = mc.get(label)
+                    if isinstance(ev, dict):
+                        lines.append(
+                            f"    mean_corr[{label}]: PBL={_fmt(ev.get('mean_correction_pbl_mean'))}  "
+                            f"x0={_fmt(ev.get('x0_pbl_mean'))}  gt={_fmt(ev.get('gt_pbl_mean'))}"
+                        )
+            lin = s.get("linear_topo") or {}
+            if lin.get("skipped"):
+                lines.append(f"    linear_topo: skipped ({lin.get('reason')})")
+            else:
+                lines.append(
+                    f"    linear_topo: pbl_mean={_fmt(lin.get('pbl_mean'))}  "
+                    f"pbl_max={_fmt(lin.get('pbl_max'))}  L_phys={_fmt(lin.get('L_phys_mse'))}  "
+                    f"n_train={lin.get('n_train')} n_eval={lin.get('n_eval')}"
+                )
+            lines.append(
+                "    NOT COMPUTED: per-bus mean solution (distinct from mean correction); "
+                "per-variable MAE/RMSE for each baseline"
+            )
+
+    # ---- D13 ----
+    lines.append(_section("(D13) Component-wise oracle residual analysis"))
+    d13 = _split_block(report, "D13")
+    if not d13:
+        lines.append("  NOT COMPUTED: entire D13 block missing")
+    else:
+        for split in ("train", "valid"):
+            s = d13.get(split) or {}
+            if not s:
+                lines.append(f"  [{split}] NOT COMPUTED")
+                continue
+            lines.append(f"  [{split}] ablation  PBL  dPBL  L_phys  dphys")
+            preferred = [
+                "all_pred",
+                "oracle_PQ_V",
+                "oracle_PQ_theta",
+                "oracle_PV_theta",
+                "oracle_PV_Q",
+                "oracle_Slack_P",
+                "oracle_Slack_Q",
+                "oracle_all_V",
+                "oracle_all_powers",
+                "oracle_all_unknowns",
+                "oracle_PQ",
+                "oracle_PV",
+                "oracle_Slack",
+            ]
+            seen = set()
+            for name in preferred + list(s.keys()):
+                if name in seen or name not in s:
+                    continue
+                seen.add(name)
+                row = s[name]
+                if not isinstance(row, dict):
+                    continue
+                lines.append(
+                    f"    {name:22s}  {_fmt(row.get('pbl_mean')):>10s}  "
+                    f"{_fmt(row.get('delta_pbl_vs_pred')):>10s}  "
+                    f"{_fmt(row.get('L_phys_mse')):>10s}  "
+                    f"{_fmt(row.get('delta_phys_vs_pred')):>10s}"
+                )
+
+    lines.append(
+        f"=== end periodic diagnostics epoch {ep} "
+        f"(JSON/CSV also under results/.../periodic_diagnostics/) ==="
+    )
+    return "\n".join(lines)
+
+
+def print_periodic_diagnostics_report(report: dict[str, Any]) -> None:
+    text = format_periodic_diagnostics_report(report)
+    print(text, flush=True)
 
 
 def _append_csv(path: Path, fieldnames: list[str], row: dict[str, Any]) -> None:
@@ -977,7 +1594,7 @@ def run_periodic_diagnostics(
 
     print(
         f"[piggn] periodic diagnostics epoch {epoch}: "
-        f"train_subset={len(train_idx)} valid_subset={len(val_idx)} → {diag_dir}",
+        f"train_subset={len(train_idx)} valid_subset={len(val_idx)} -> {diag_dir}",
         flush=True,
     )
 
@@ -1044,6 +1661,12 @@ def run_periodic_diagnostics(
         model.train()
     else:
         model.eval()
+
+    # Mandatory Colab/stdout dump (numbers, not just the JSON path).
+    try:
+        print_periodic_diagnostics_report(report)
+    except Exception as exc:  # noqa: BLE001 — never abort training for pretty-print
+        print(f"[piggn] periodic diagnostics print failed: {exc}", flush=True)
 
     # Persist JSON
     json_path = diag_dir / f"diagnostics_epoch_{int(epoch):03d}.json"

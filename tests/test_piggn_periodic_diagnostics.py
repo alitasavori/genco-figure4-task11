@@ -17,6 +17,7 @@ from piggn_grit_v10.model import PiGnnGritV10  # noqa: E402
 from piggn_grit_v10.periodic_diagnostics import (  # noqa: E402
     SCHEMA_TOP_KEYS,
     fixed_subset_indices,
+    format_periodic_diagnostics_report,
     is_periodic_diag_epoch,
     run_periodic_diagnostics,
 )
@@ -138,3 +139,14 @@ def test_periodic_diagnostics_schema(tiny_caches, tmp_path):
     payload = json.loads(path.read_text(encoding="utf-8"))
     assert payload["epoch"] == 0
     assert (tmp_path / "periodic_diagnostics" / "diagnostics_history.csv").is_file()
+    text = format_periodic_diagnostics_report(report)
+    for hdr in (
+        "(D1) Physical state",
+        "(D3) Physical prediction",
+        "(D5) Supervised and physics",
+        "(D13) Component-wise oracle",
+        "end periodic diagnostics epoch 0",
+    ):
+        assert hdr in text
+    assert "oracle PBL" in text
+    assert "pred PBL" in text
