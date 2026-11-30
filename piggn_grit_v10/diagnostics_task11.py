@@ -7,10 +7,14 @@ Reports:
   4. Supervised vs physics gradient norms and cosine similarity
   4c. Physics autograd vs finite-difference (dL_phys/dXhat, dL_phys/dTheta)
   5. Micro-batch accumulation vs full-batch gradient check
-  6. Single-scenario overfitting (sup-only / phys-only / combined)
+  5b. Micro-batch check in full precision (no autocast; FP32 + FP64)
+  6. Single-scenario overfitting (sup-only / phys-only / combined) — full curves
   7. Per-type (PQ/PV/Slack) PBL and worst buses
   8. Checkpoint / run_config compatibility
   9. Average-solution / variability (gamma, Pearson corr across operating points)
+  10. Fixed-topology mean-correction baseline (train → eval valid PBL)
+  11. Direct no-NN physics optimization of unknowns (one scenario)
+  12. Per-variable / per-bus-type grad norms, supervised errors, PBL
 
 Uses the same ``metrics.nodal_power_residual`` / ``pbl_per_bus`` path as reported
 ``val_PBL`` / test PBL. Model selection guidance: prefer **validation** PBL.
@@ -27,6 +31,13 @@ from typing import Any
 import numpy as np
 import torch
 
+from piggn_grit_v10.diag_extended import (
+    correction_magnitudes,
+    direct_physics_optimize,
+    mean_correction_baseline,
+    microbatch_grad_full_precision,
+    per_type_variable_breakdowns,
+)
 from piggn_grit_v10.diag_physics_grads import (
     matpower_case57_graph,
     print_physics_grad_report,
@@ -38,6 +49,7 @@ from piggn_grit_v10.graph import TYPE_PQ, TYPE_PV, TYPE_SLACK
 from piggn_grit_v10.losses import (
     DEFAULT_SUPERVISED_SCALES,
     angle_wrap_error,
+    fit_supervised_scales,
     power_physics_loss,
     power_physics_pbl,
     power_residuals as train_power_residuals,
@@ -62,8 +74,30 @@ from piggn_grit_v10.train_pfdelta_task11 import (
 )
 
 
-SCALES = dict(DEFAULT_SUPERVISED_SCALES)
 TYPE_NAMES = {TYPE_PQ: "PQ", TYPE_PV: "PV", TYPE_SLACK: "Slack"}
+
+
+def _resolve_diag_scales(
+    out_dir: Path,
+    train_cache: GraphTopologyCache,
+) -> tuple[dict[str, float], str]:
+    """Prefer run ``supervised_scales.json``, else fit from train pool, else defaults."""
+    path = out_dir / "supervised_scales.json"
+    if path.is_file():
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            scales = payload.get("scales") or payload
+            if all(k in scales for k in ("P", "Q", "V", "theta")):
+                return {k: float(scales[k]) for k in ("P", "Q", "V", "theta")}, "from_supervised_scales_json"
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            pass
+    try:
+        assert train_cache._target is not None
+        types0 = train_cache.static_at(0).types
+        fitted = fit_supervised_scales(train_cache._target, types0)
+        return fitted, "fit_from_train_cache"
+    except Exception:  # noqa: BLE001
+        return dict(DEFAULT_SUPERVISED_SCALES), "default_hardcoded"
 
 
 def _pbl_pool(per_bus: torch.Tensor) -> dict[str, float]:
@@ -401,15 +435,28 @@ def single_scenario_overfit(
     steps: int = 300,
     lr: float = 3e-3,
     scenario_index: int = 0,
+    log_every: int = 1,
 ) -> dict[str, Any]:
-    """Overfit one scenario under supervised-only, physics-only, and combined objectives."""
+    """Overfit one scenario under supervised-only, physics-only, and combined objectives.
+
+    ``history`` stores a full convergence curve (every ``log_every`` steps; default 1).
+    Console still prints sparsely.
+    """
     g = cache.graph_at(scenario_index)
     modes = {
         "supervised_only": (1.0, 0.0),
         "physics_only": (0.0, 1.0),
         "combined": (1.0, float(lambda_physics)),
     }
-    out: dict[str, Any] = {"scenario_index": scenario_index, "steps": steps, "lr": lr, "modes": {}}
+    log_every = max(1, int(log_every))
+    print_every = max(1, steps // 10)
+    out: dict[str, Any] = {
+        "scenario_index": scenario_index,
+        "steps": steps,
+        "lr": lr,
+        "log_every": log_every,
+        "modes": {},
+    }
     for name, (w_sup, w_phys) in modes.items():
         set_seed(0)
         model = PiGnnGritV10(PiGnnGritConfig()).to(device)
@@ -424,28 +471,29 @@ def single_scenario_overfit(
             loss = w_sup * parts["sup"] + w_phys * l_phys
             loss.backward()
             opt.step()
-            if step == 1 or step % max(1, steps // 10) == 0 or step == steps:
+            record = step == 1 or step % log_every == 0 or step == steps
+            if record:
                 with torch.no_grad():
                     pbl = pbl_per_bus(nodal_power_residual(pred, g.ybus)).mean().item()
                     pbl_tgt = pbl_per_bus(nodal_power_residual(g.target, g.ybus)).mean().item()
                     pbl_x0 = pbl_per_bus(nodal_power_residual(g.x0, g.ybus)).mean().item()
-                hist.append(
-                    {
-                        "step": step,
-                        "loss": float(loss.detach()),
-                        "L_sup": float(parts["sup"].detach()),
-                        "L_phys_mse": float(l_phys.detach()),
-                        "pred_pbl": float(pbl),
-                        "target_pbl": float(pbl_tgt),
-                        "x0_pbl": float(pbl_x0),
-                    }
-                )
-                print(
-                    f"  overfit {name} step {step}/{steps}  "
-                    f"loss={loss.item():.4g} L_sup={parts['sup'].item():.4g} "
-                    f"L_phys={l_phys.item():.4g} pred_pbl={pbl:.4g}",
-                    flush=True,
-                )
+                row = {
+                    "step": step,
+                    "loss": float(loss.detach()),
+                    "L_sup": float(parts["sup"].detach()),
+                    "L_phys_mse": float(l_phys.detach()),
+                    "pred_pbl": float(pbl),
+                    "target_pbl": float(pbl_tgt),
+                    "x0_pbl": float(pbl_x0),
+                }
+                hist.append(row)
+                if step == 1 or step % print_every == 0 or step == steps:
+                    print(
+                        f"  overfit {name} step {step}/{steps}  "
+                        f"loss={loss.item():.4g} L_sup={parts['sup'].item():.4g} "
+                        f"L_phys={l_phys.item():.4g} pred_pbl={pbl:.4g}",
+                        flush=True,
+                    )
         out["modes"][name] = {
             "w_sup": w_sup,
             "w_phys": w_phys,
@@ -620,9 +668,12 @@ def run_diagnostics(
     eval_batch: int = 64,
     max_eval: int | None = None,
     overfit_steps: int = 300,
+    overfit_log_every: int = 1,
     seed: int = 0,
     skip_overfit: bool = False,
     skip_test: bool = False,
+    skip_extended: bool = False,
+    direct_phys_steps: int = 400,
 ) -> dict[str, Any]:
     fraction = parse_data_fraction() if fraction is None else float(fraction)
     device_t = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -644,6 +695,12 @@ def run_diagnostics(
     val_split = load_valid_split(data_root, fraction)
     train_cache = GraphTopologyCache(train_split, device_t)
     val_cache = GraphTopologyCache(val_split, device_t)
+    scales, scales_source = _resolve_diag_scales(out_dir, train_cache)
+    print(
+        f"[piggn-diag] supervised scales ({scales_source}): "
+        f"P={scales['P']:.4g} Q={scales['Q']:.4g} V={scales['V']:.4g} theta={scales['theta']:.4g}",
+        flush=True,
+    )
 
     categories: list[tuple[str, GraphTopologyCache]] = [
         ("train_N", train_cache),
@@ -666,11 +723,17 @@ def run_diagnostics(
         "batch_size": batch_size,
         "micro_batch": micro_batch,
         "lambda_physics": lambda_physics,
-        "scales": SCALES,
+        "scales": scales,
+        "scales_source": scales_source,
         "note": (
             "Reported PBL uses metrics.nodal_power_residual (float64) — same as val/test logs. "
             "Training L_phys is MSE of residuals (losses.power_physics_loss); "
             "train_PBL is mean L2 (losses.power_physics_pbl). Prefer valid_N for selection."
+        ),
+        "colab_note": (
+            "Fresh train after f1b989a: zero-init decoder + train-fitted scales. "
+            "Resuming a legacy last.pt (e.g. ep24) loads old decoder weights (init fix N/A) "
+            "but newly fitted scales still apply on the next train from this code."
         ),
     }
 
@@ -728,7 +791,7 @@ def run_diagnostics(
     # ---- 3: supervised + raw errors on validation (selection split) ----
     print("\n=== (3) Supervised losses + unnormalized errors (valid_N) ===", flush=True)
     err_val = supervised_and_raw_errors(
-        model, val_cache, scales=SCALES, eval_batch=eval_batch, max_scenarios=max_eval
+        model, val_cache, scales=scales, eval_batch=eval_batch, max_scenarios=max_eval
     )
     print(json.dumps(err_val, indent=2), flush=True)
     results["supervised_valid"] = err_val
@@ -815,7 +878,7 @@ def run_diagnostics(
         model,
         train_cache,
         lambda_physics=lambda_physics,
-        scales=SCALES,
+        scales=scales,
         batch_size=batch_size,
         micro_batch=micro_batch,
         seed=seed,
@@ -823,18 +886,41 @@ def run_diagnostics(
     print(json.dumps(grads, indent=2), flush=True)
     results["gradients"] = grads
 
-    # ---- 6: single-scenario overfit ----
+    # ---- 5b: micro-batch in full precision (no autocast) ----
+    print("\n=== (5b) Micro-batch grad check full precision (no autocast) ===", flush=True)
+    try:
+        mb_fp = microbatch_grad_full_precision(
+            model,
+            train_cache,
+            lambda_physics=lambda_physics,
+            scales=scales,
+            batch_size=min(batch_size, 16),
+            micro_batch=min(micro_batch, 8),
+            dtypes=(torch.float32, torch.float64),
+            seed=seed,
+        )
+        results["microbatch_full_precision"] = mb_fp
+        print(json.dumps(mb_fp.get("verdict", {}), indent=2), flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"  microbatch full-precision check failed: {exc}", flush=True)
+        results["microbatch_full_precision"] = {"error": str(exc)}
+
+    # ---- 6: single-scenario overfit (full convergence curves) ----
     if not skip_overfit:
-        print("\n=== (6) Single-scenario overfitting ===", flush=True)
+        print("\n=== (6) Single-scenario overfitting (full curves → JSON) ===", flush=True)
         overfit = single_scenario_overfit(
             train_cache,
             device=device_t,
-            scales=SCALES,
+            scales=scales,
             lambda_physics=lambda_physics,
             steps=overfit_steps,
             scenario_index=0,
+            log_every=overfit_log_every,
         )
         results["overfit"] = overfit
+        overfit_path = diag_dir / "overfit_curves.json"
+        overfit_path.write_text(json.dumps(overfit, indent=2), encoding="utf-8")
+        print(f"  wrote {overfit_path.resolve()}", flush=True)
         for mode, payload in overfit["modes"].items():
             fin = payload["final"]
             print(
@@ -875,6 +961,92 @@ def run_diagnostics(
         print(f"  variability diagnostic failed / skipped: {exc}", flush=True)
         results["variability_valid"] = {"skipped": True, "reason": str(exc)}
 
+    if not skip_extended:
+        # ---- 10: mean-correction baseline ----
+        print("\n=== (10) Fixed-topology mean-correction baseline ===", flush=True)
+        try:
+            mc = mean_correction_baseline(
+                train_cache,
+                val_cache,
+                eval_batch=eval_batch,
+                max_train=max_eval,
+                max_val=max_eval,
+            )
+            results["mean_correction_baseline"] = mc
+            if not mc.get("skipped"):
+                val_mc = mc.get("valid_N", {})
+                print(
+                    f"  valid mean_corr PBL={val_mc.get('mean_correction_pbl_mean'):.6g}  "
+                    f"x0={val_mc.get('x0_pbl_mean'):.6g}  gt={val_mc.get('gt_pbl_mean'):.6g}",
+                    flush=True,
+                )
+                print(f"  {mc.get('interpretation')}", flush=True)
+            else:
+                print(f"  skipped: {mc.get('reason')}", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"  mean-correction failed: {exc}", flush=True)
+            results["mean_correction_baseline"] = {"error": str(exc)}
+
+        # Correction magnitudes (pred-x0 vs target-x0) on valid.
+        print("\n=== (10b) Correction magnitudes (valid_N) ===", flush=True)
+        try:
+            cm = correction_magnitudes(
+                model, val_cache, eval_batch=eval_batch, max_scenarios=max_eval
+            )
+            results["correction_magnitudes_valid"] = cm
+            print(
+                f"  median ||pred-x0||/||target-x0|| = "
+                f"{cm['overall_unknown_l2']['ratio_pred_over_true_l2']['median']:.4g}  "
+                f"under_correction={cm.get('under_correction_suspicion')}",
+                flush=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"  correction magnitudes failed: {exc}", flush=True)
+            results["correction_magnitudes_valid"] = {"error": str(exc)}
+
+        # ---- 11: direct no-NN physics opt ----
+        print("\n=== (11) Direct no-NN physics optimization (train scenario 0) ===", flush=True)
+        try:
+            g0 = train_cache.graph_at(0)
+            dpo = direct_physics_optimize(
+                g0, steps=direct_phys_steps, lr=5e-3, init="x0", seed=seed
+            )
+            results["direct_physics_opt"] = dpo
+            dpo_path = diag_dir / "direct_physics_opt.json"
+            dpo_path.write_text(json.dumps(dpo, indent=2), encoding="utf-8")
+            print(
+                f"  L_phys {dpo['before']['L_phys']:.4g}->{dpo['after']['L_phys']:.4g}  "
+                f"pbl {dpo['before']['pbl']:.4g}->{dpo['after']['pbl']:.4g}  "
+                f"beat_x0={dpo.get('beat_x0_pbl')} near_gt={dpo.get('near_gt_pbl')}",
+                flush=True,
+            )
+            print(f"  wrote {dpo_path.resolve()}", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"  direct physics opt failed: {exc}", flush=True)
+            results["direct_physics_opt"] = {"error": str(exc)}
+
+        # ---- 12: per-variable / per-bus-type breakdowns ----
+        print("\n=== (12) Per-variable / per-bus-type grad norms + errors + PBL ===", flush=True)
+        try:
+            br = per_type_variable_breakdowns(
+                model,
+                train_cache,
+                scales=scales,
+                batch_size=min(batch_size, 32),
+                seed=seed,
+            )
+            results["per_type_variable_breakdown"] = br
+            print(json.dumps(br.get("grad_norm_ratios", {}), indent=2), flush=True)
+            print(f"  pbl_by_bus_type: {br.get('pbl_by_bus_type')}", flush=True)
+            print(f"  mae_by_unknown_variable: {br.get('mae_by_unknown_variable')}", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"  per-type breakdown failed: {exc}", flush=True)
+            results["per_type_variable_breakdown"] = {"error": str(exc)}
+    else:
+        results["mean_correction_baseline"] = None
+        results["direct_physics_opt"] = None
+        results["per_type_variable_breakdown"] = None
+
     path = diag_dir / "diagnostics_report.json"
     path.write_text(json.dumps(results, indent=2), encoding="utf-8")
     print(f"\n[piggn-diag] wrote {path.resolve()}", flush=True)
@@ -886,6 +1058,13 @@ def run_diagnostics(
         "[piggn-diag] collapse read: if (9) median gamma<<1 and median corr~0 while "
         "(4c)/(6) say physics grads OK, training is fitting an average OP-insensitive state "
         "(PBL floor near x0), not a graph-break in L_phys.",
+        flush=True,
+    )
+    print(
+        "[piggn-diag] JSON keys: gt_and_x0_pbl, supervised_valid, gradients, "
+        "microbatch_full_precision, overfit, variability_valid, mean_correction_baseline, "
+        "correction_magnitudes_valid, direct_physics_opt, per_type_variable_breakdown, "
+        "physics_gradient_fd, pred_pbl_by_type_valid, checkpoint.",
         flush=True,
     )
     return results
@@ -906,8 +1085,16 @@ def main() -> None:
     p.add_argument("--eval-batch", type=int, default=64)
     p.add_argument("--max-eval", type=int, default=None, help="Cap scenarios per split (smoke)")
     p.add_argument("--overfit-steps", type=int, default=300)
+    p.add_argument(
+        "--overfit-log-every",
+        type=int,
+        default=1,
+        help="Record every N steps into overfit history (1 = full curve)",
+    )
+    p.add_argument("--direct-phys-steps", type=int, default=400)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--skip-overfit", action="store_true")
+    p.add_argument("--skip-extended", action="store_true", help="Skip mean-corr / direct-opt / per-type")
     p.add_argument("--skip-test", action="store_true", help="Skip N/N-1/N-2/C2I GT/x0 PBL")
     args = p.parse_args()
     if args.data_fraction is not None:
@@ -922,9 +1109,12 @@ def main() -> None:
         eval_batch=args.eval_batch,
         max_eval=args.max_eval,
         overfit_steps=args.overfit_steps,
+        overfit_log_every=args.overfit_log_every,
         seed=args.seed,
         skip_overfit=args.skip_overfit,
+        skip_extended=args.skip_extended,
         skip_test=args.skip_test,
+        direct_phys_steps=args.direct_phys_steps,
     )
 
 

@@ -282,6 +282,41 @@ def check_decode_known_slots(
     return {"pass": all_ok, "checks": checks}
 
 
+def _inflate_near_zero_decoder_heads(model: PiGnnGritV10, *, target_std: float = 1e-2) -> dict[str, Any]:
+    """Temporarily inflate near-zero final decoder Linears for FD conditioning.
+
+    Zero-init (std~1e-4) is correct for training (pred≈x0) but makes
+    ``∂L/∂h ≈ Wᵀ ∂L/∂out`` tiny, so central FD on early params is ill-conditioned.
+    Inflating only for the FD probe does not change the training init contract.
+    """
+    info: dict[str, Any] = {"inflated": False, "modules": []}
+    backups: list[tuple[nn.Parameter, torch.Tensor]] = []
+    for name in ("dec_pq", "dec_pv", "dec_slack"):
+        mod = getattr(model, name, None)
+        if mod is None or not hasattr(mod, "net"):
+            continue
+        last = mod.net[-1] if hasattr(mod.net, "__getitem__") else None
+        if not isinstance(last, nn.Linear):
+            continue
+        w = last.weight
+        cur = float(w.detach().std())
+        if cur < 0.5 * target_std:
+            backups.append((w, w.detach().clone()))
+            with torch.no_grad():
+                scale = target_std / max(cur, 1e-12)
+                w.mul_(scale)
+            info["modules"].append({"name": name, "std_before": cur, "scale": scale})
+            info["inflated"] = True
+    info["_backups"] = backups
+    return info
+
+
+def _restore_decoder_head_backups(info: dict[str, Any]) -> None:
+    for param, data in info.get("_backups") or []:
+        with torch.no_grad():
+            param.copy_(data)
+
+
 def check_physics_grad_wrt_params(
     model: PiGnnGritV10,
     graph: PowerFlowGraph,
@@ -290,111 +325,122 @@ def check_physics_grad_wrt_params(
     n_param_fd: int = 6,
     rel_tol: float = 8e-2,
     abs_tol: float = 1e-4,
+    inflate_near_zero_decoder: bool = True,
 ) -> dict[str, Any]:
     """Autograd ``∂L_phys/∂Θ`` through full model + FD spot-check on a few parameters."""
+    inflate_info = (
+        _inflate_near_zero_decoder_heads(model) if inflate_near_zero_decoder else {"inflated": False}
+    )
     model.train()
     model.zero_grad(set_to_none=True)
     pred = model(graph)
     # Ensure decode did not break the graph for unknowns.
-    if not pred.requires_grad:
-        return {
-            "pass": False,
-            "graph_break": True,
-            "error": "pred.requires_grad is False after forward - silent detach in encode/decode",
-        }
-    l_phys = power_physics_loss(pred, graph.ybus)
-    l_phys.backward()
+    try:
+        if not pred.requires_grad:
+            return {
+                "pass": False,
+                "graph_break": True,
+                "error": "pred.requires_grad is False after forward - silent detach in encode/decode",
+                "decoder_heads_inflated_for_fd": bool(inflate_info.get("inflated")),
+            }
+        l_phys = power_physics_loss(pred, graph.ybus)
+        l_phys.backward()
 
-    module_norms: dict[str, float] = {}
-    nonzero_params = 0
-    total_params = 0
-    named: list[tuple[str, nn.Parameter]] = []
-    for name, p in model.named_parameters():
-        if not p.requires_grad:
-            continue
-        total_params += 1
-        named.append((name, p))
-        g = p.grad
-        nrm = float(g.detach().norm()) if g is not None else 0.0
-        # Aggregate by top-level module.
-        top = name.split(".")[0]
-        module_norms[top] = module_norms.get(top, 0.0) + nrm
-        if g is not None and float(g.abs().sum()) > 0.0:
-            nonzero_params += 1
+        module_norms: dict[str, float] = {}
+        nonzero_params = 0
+        total_params = 0
+        named: list[tuple[str, nn.Parameter]] = []
+        for name, p in model.named_parameters():
+            if not p.requires_grad:
+                continue
+            total_params += 1
+            named.append((name, p))
+            g = p.grad
+            nrm = float(g.detach().norm()) if g is not None else 0.0
+            # Aggregate by top-level module.
+            top = name.split(".")[0]
+            module_norms[top] = module_norms.get(top, 0.0) + nrm
+            if g is not None and float(g.abs().sum()) > 0.0:
+                nonzero_params += 1
 
-    # FD spot-check: pick scalar entries from decoder / encoder weights with non-zero autograd.
-    fd_rows = []
-    candidates: list[tuple[str, nn.Parameter, int]] = []
-    for name, p in named:
-        if p.grad is None or float(p.grad.abs().sum()) == 0.0:
-            continue
-        # Prefer decode / encode / first layer for coverage.
-        if not any(k in name for k in ("dec_", "enc_", "layers.0")):
-            continue
-        flat_g = p.grad.detach().reshape(-1)
-        flat_idx = int(torch.argmax(flat_g.abs()).item())
-        candidates.append((name, p, flat_idx))
-    # Also allow any param if preferential list empty.
-    if not candidates:
+        # FD spot-check: prefer large-|grad| entries in decode / encode / first layer.
+        fd_rows = []
+        candidates: list[tuple[float, str, nn.Parameter, int]] = []
         for name, p in named:
-            if p.grad is None:
+            if p.grad is None or float(p.grad.abs().sum()) == 0.0:
+                continue
+            if not any(k in name for k in ("dec_", "enc_", "layers.0")):
                 continue
             flat_g = p.grad.detach().reshape(-1)
-            if float(flat_g.abs().max()) == 0.0:
-                continue
-            candidates.append((name, p, int(torch.argmax(flat_g.abs()).item())))
-            if len(candidates) >= n_param_fd:
-                break
-    candidates = candidates[:n_param_fd]
+            flat_idx = int(torch.argmax(flat_g.abs()).item())
+            candidates.append((float(flat_g[flat_idx].abs()), name, p, flat_idx))
+        candidates.sort(key=lambda t: t[0], reverse=True)
+        if not candidates:
+            for name, p in named:
+                if p.grad is None:
+                    continue
+                flat_g = p.grad.detach().reshape(-1)
+                if float(flat_g.abs().max()) == 0.0:
+                    continue
+                flat_idx = int(torch.argmax(flat_g.abs()).item())
+                candidates.append((float(flat_g[flat_idx].abs()), name, p, flat_idx))
+            candidates.sort(key=lambda t: t[0], reverse=True)
+        picked = candidates[:n_param_fd]
 
-    for name, p, flat_idx in candidates:
-        auto_v = float(p.grad.detach().reshape(-1)[flat_idx])
-        # Central FD on that scalar parameter.
-        with torch.no_grad():
-            flat = p.data.reshape(-1)
-            orig = float(flat[flat_idx])
-            flat[flat_idx] = orig + eps
-            lp = float(power_physics_loss(model(graph), graph.ybus))
-            flat[flat_idx] = orig - eps
-            lm = float(power_physics_loss(model(graph), graph.ybus))
-            flat[flat_idx] = orig
-        fd_v = (lp - lm) / (2.0 * eps)
-        rel = _rel_err(auto_v, fd_v, atol=abs_tol)
-        ok = (abs(auto_v - fd_v) <= abs_tol) or (rel <= rel_tol)
-        fd_rows.append(
-            {
-                "param": name,
-                "flat_index": flat_idx,
-                "autograd": auto_v,
-                "fd": fd_v,
-                "rel_err": rel,
-                "pass": ok,
-            }
-        )
+        for _mag, name, p, flat_idx in picked:
+            auto_v = float(p.grad.detach().reshape(-1)[flat_idx])
+            # Central FD on that scalar parameter (float64 loss for stability).
+            with torch.no_grad():
+                flat = p.data.reshape(-1)
+                orig = float(flat[flat_idx])
+                flat[flat_idx] = orig + eps
+                lp = float(power_physics_loss(model(graph), graph.ybus).double())
+                flat[flat_idx] = orig - eps
+                lm = float(power_physics_loss(model(graph), graph.ybus).double())
+                flat[flat_idx] = orig
+            fd_v = (lp - lm) / (2.0 * eps)
+            rel = _rel_err(auto_v, fd_v, atol=abs_tol)
+            ok = (abs(auto_v - fd_v) <= abs_tol) or (rel <= rel_tol)
+            fd_rows.append(
+                {
+                    "param": name,
+                    "flat_index": flat_idx,
+                    "autograd": auto_v,
+                    "fd": fd_v,
+                    "rel_err": rel,
+                    "pass": ok,
+                }
+            )
 
-    n_fd_pass = sum(1 for r in fd_rows if r["pass"])
-    params_nonzero = nonzero_params > 0
-    dec_ok = all(module_norms.get(k, 0.0) > 0.0 for k in ("dec_pq", "dec_pv", "dec_slack"))
-    enc_ok = all(module_norms.get(k, 0.0) > 0.0 for k in ("enc_pq", "enc_pv", "enc_slack"))
-    layers_ok = module_norms.get("layers", 0.0) > 0.0
-    fd_pass = (n_fd_pass == len(fd_rows)) and len(fd_rows) > 0
-    return {
-        "L_phys": float(l_phys.detach()),
-        "pred_requires_grad": True,
-        "n_params_with_grad": nonzero_params,
-        "n_params_total": total_params,
-        "physics_param_grads_nonzero": params_nonzero,
-        "module_grad_norms": module_norms,
-        "decoder_grads_nonzero": dec_ok,
-        "encoder_grads_nonzero": enc_ok,
-        "layer_grads_nonzero": layers_ok,
-        "param_fd_checks": fd_rows,
-        "param_fd_pass_rate": float(n_fd_pass) / max(len(fd_rows), 1),
-        "eps": eps,
-        "rel_tol": rel_tol,
-        "pass": bool(params_nonzero and dec_ok and enc_ok and layers_ok and fd_pass),
-        "graph_break": False,
-    }
+        n_fd_pass = sum(1 for r in fd_rows if r["pass"])
+        params_nonzero = nonzero_params > 0
+        dec_ok = all(module_norms.get(k, 0.0) > 0.0 for k in ("dec_pq", "dec_pv", "dec_slack"))
+        enc_ok = all(module_norms.get(k, 0.0) > 0.0 for k in ("enc_pq", "enc_pv", "enc_slack"))
+        layers_ok = module_norms.get("layers", 0.0) > 0.0
+        fd_pass = (n_fd_pass == len(fd_rows)) and len(fd_rows) > 0
+        return {
+            "L_phys": float(l_phys.detach()),
+            "pred_requires_grad": True,
+            "n_params_with_grad": nonzero_params,
+            "n_params_total": total_params,
+            "physics_param_grads_nonzero": params_nonzero,
+            "module_grad_norms": module_norms,
+            "decoder_grads_nonzero": dec_ok,
+            "encoder_grads_nonzero": enc_ok,
+            "layer_grads_nonzero": layers_ok,
+            "param_fd_checks": fd_rows,
+            "param_fd_pass_rate": float(n_fd_pass) / max(len(fd_rows), 1),
+            "eps": eps,
+            "rel_tol": rel_tol,
+            "decoder_heads_inflated_for_fd": bool(inflate_info.get("inflated")),
+            "decoder_inflate_detail": {
+                k: v for k, v in inflate_info.items() if k != "_backups"
+            },
+            "pass": bool(params_nonzero and dec_ok and enc_ok and layers_ok and fd_pass),
+            "graph_break": False,
+        }
+    finally:
+        _restore_decoder_head_backups(inflate_info)
 
 
 def run_physics_gradient_verification(
