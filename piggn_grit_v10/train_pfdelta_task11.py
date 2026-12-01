@@ -73,6 +73,11 @@ from piggn_grit_v10.task11_data import (
     resolve_data_root,
     split_pbl_report,
 )
+from storage import COLAB_MYDRIVE, in_colab, mount_drive
+
+# Mirror TPGT Drive layout (``train_tpgt_task11.google_drive_root`` / Foundation Model).
+WINDOWS_DRIVE = Path(r"K:\My Drive")
+FOUNDATION_MODEL_DIRNAME = "Foundation Model"
 
 
 def set_seed(seed: int) -> None:
@@ -147,6 +152,71 @@ A5_OUT_PREFIX = "piggn_grit_v12_case57_rpe_sigma_mhalf"
 EXPERIMENT_OUT_PREFIX = V10_OUT_PREFIX
 
 
+def google_drive_root() -> Path | None:
+    """Colab MyDrive after mount, or the Windows Google Drive client root."""
+    if in_colab():
+        return mount_drive()
+    if WINDOWS_DRIVE.is_dir():
+        return WINDOWS_DRIVE
+    return None
+
+
+def foundation_model_root(drive: Path | None = None) -> Path | None:
+    """``MyDrive/Foundation Model`` for Colab (and optional local Drive opt-in).
+
+    Default local / non-Colab keeps relative ``results/…`` under the repo.
+    Set ``PIGGN_USE_DRIVE_OUT=1`` to mirror TPGT's Windows ``K:\\My Drive\\Foundation Model``.
+    """
+    if drive is None:
+        drive = google_drive_root()
+    if drive is None:
+        return None
+    foundation = drive / FOUNDATION_MODEL_DIRNAME
+    if in_colab():
+        return foundation
+    use_drive = os.environ.get("PIGGN_USE_DRIVE_OUT", "").strip() in (
+        "1",
+        "true",
+        "True",
+        "yes",
+        "YES",
+    )
+    if use_drive and foundation.is_dir():
+        return foundation
+    return None
+
+
+def is_persistent_drive_path(path: Path) -> bool:
+    """True when ``path`` lives under Colab MyDrive or the Windows Google Drive client."""
+    resolved = path.expanduser().resolve()
+    markers = (
+        Path("/content/drive/MyDrive"),
+        Path("/content/drive/My Drive"),
+        WINDOWS_DRIVE,
+        COLAB_MYDRIVE,
+    )
+    for marker in markers:
+        try:
+            if marker.is_dir() and resolved.is_relative_to(marker.resolve()):
+                return True
+        except (OSError, ValueError):
+            continue
+    text = str(resolved).replace("\\", "/").lower()
+    return "/content/drive/mydrive" in text or "/my drive/foundation model" in text
+
+
+def require_persistent_output_dir(path: Path, *, purpose: str) -> Path:
+    """Create ``path`` and refuse ephemeral ``/content/...`` outputs on Colab."""
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    if in_colab() and not is_persistent_drive_path(path):
+        raise RuntimeError(
+            f"{purpose} must write under Google Drive (MyDrive/Foundation Model/...), "
+            f"got ephemeral path {path}. Mount Drive and re-run the prep cell."
+        )
+    return path
+
+
 def experiment_out_prefix(variant: str | None = None) -> str:
     """Run-folder stem for the active arch / RPE experiment family."""
     try:
@@ -161,8 +231,38 @@ def experiment_out_prefix(variant: str | None = None) -> str:
 
 
 def default_out_dir(fraction: float, variant: str | None = None) -> Path:
+    """Run folder: Drive ``Foundation Model/<stem>_f*`` on Colab; local ``results/<stem>_f*``.
+
+    Example Colab path::
+
+        /content/drive/MyDrive/Foundation Model/piggn_grit_v13_case57_a6_rpe_std_k5_f1
+    """
     prefix = experiment_out_prefix(variant)
-    return Path(f"results/{prefix}_{fraction_slug(fraction)}")
+    name = f"{prefix}_{fraction_slug(fraction)}"
+    foundation = foundation_model_root()
+    if foundation is not None:
+        return foundation / name
+    return Path("results") / name
+
+
+def resolve_out_dir(
+    path: Path | str | None,
+    fraction: float,
+    *,
+    variant: str | None = None,
+    purpose: str = "PI-GNN–GRIT",
+) -> Path:
+    """Resolve ``--out`` / default and require Drive persistence on Colab."""
+    if path is not None:
+        out = Path(path)
+    else:
+        if in_colab() and google_drive_root() is None:
+            raise RuntimeError(
+                f"{purpose}: Google Drive is not mounted; run the Colab prep / "
+                "Drive mount cell so outputs land under MyDrive/Foundation Model/..."
+            )
+        out = default_out_dir(fraction, variant=variant)
+    return require_persistent_output_dir(out, purpose=purpose)
 
 
 def allow_cross_fraction_resume() -> bool:
@@ -223,11 +323,23 @@ def candidate_resume_dirs(
     tagged = default_out_dir(fraction, variant=v)
     ordered: list[Path] = [Path(out_dir), tagged]
     cross_ok = allow_cross_fraction_resume()
+    foundation = foundation_model_root()
     if not isolated and (cross_ok or abs(float(fraction) - 1.0) < 1e-12):
         ordered.append(LEGACY_OUT_DIR)
-    parent = Path("results")
-    if parent.is_dir():
-        siblings: list[tuple[float, Path]] = []
+        if foundation is not None:
+            ordered.append(foundation / LEGACY_OUT_DIR.name)
+    # Scan Drive Foundation Model (or local results/) for same-stem siblings.
+    parents: list[Path] = []
+    for parent in (Path(out_dir).parent, Path("results"), foundation):
+        if parent is None:
+            continue
+        if parent not in parents:
+            parents.append(parent)
+    siblings: list[tuple[float, Path]] = []
+    seen_child: set[str] = set()
+    for parent in parents:
+        if not parent.is_dir():
+            continue
         for child in parent.iterdir():
             if not child.is_dir():
                 continue
@@ -236,6 +348,10 @@ def candidate_resume_dirs(
                 continue
             if not name.startswith(f"{prefix}_"):
                 continue
+            key = str(child.resolve()) if child.exists() else str(child)
+            if key in seen_child:
+                continue
+            seen_child.add(key)
             child_frac = parse_fraction_from_out_dir(child)
             if not cross_ok and not _fractions_match(child_frac, fraction):
                 continue
@@ -246,8 +362,8 @@ def candidate_resume_dirs(
                 except OSError:
                     pass
             siblings.append((mtime, child))
-        siblings.sort(key=lambda t: t[0], reverse=True)
-        ordered.extend(path for _, path in siblings)
+    siblings.sort(key=lambda t: t[0], reverse=True)
+    ordered.extend(path for _, path in siblings)
 
     uniq: list[Path] = []
     seen: set[str] = set()
@@ -1755,10 +1871,12 @@ def main() -> None:
         else int(os.environ.get("PIGGN_BATCH_SIZE", "32"))
     )
     device = torch.device(args.device)
-    out_dir = (
-        Path(args.out) if args.out is not None else default_out_dir(fraction, variant=arch_variant)
+    out_dir = resolve_out_dir(
+        args.out,
+        fraction,
+        variant=arch_variant,
+        purpose="PI-GNN–GRIT checkpoints/logs",
     )
-    out_dir.mkdir(parents=True, exist_ok=True)
     scales = dict(DEFAULT_SUPERVISED_SCALES)
     allow_resume = not (
         args.no_resume or os.environ.get("PIGGN_NO_RESUME", "").strip() in ("1", "true", "True")
@@ -1809,7 +1927,19 @@ def main() -> None:
     )
     n_params = PiGnnGritV10.count_parameters_for_arch(arch_variant)
     print(f"[piggn] param_count({arch_variant})={n_params:,}", flush=True)
-    print(f"[piggn] out → {out_dir.resolve()}  resume={'on' if allow_resume else 'off'}", flush=True)
+    out_note = "Drive" if is_persistent_drive_path(out_dir) else "local"
+    print(
+        f"[piggn] out → {out_dir.resolve()}  ({out_note})  "
+        f"resume={'on' if allow_resume else 'off'}",
+        flush=True,
+    )
+    if in_colab():
+        print(
+            f"[piggn] Colab persistence: checkpoints / figures / periodic_diagnostics / "
+            f"run_config write under Drive Foundation Model "
+            f"({out_dir.name}/…), not ephemeral /content/…/results.",
+            flush=True,
+        )
     if not allow_resume:
         print(
             "[piggn] FRESH_START/no-resume: weight checkpoints ignored; "

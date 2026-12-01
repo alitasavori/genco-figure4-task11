@@ -68,7 +68,8 @@ from piggn_grit_v10.task11_data import (
 )
 from piggn_grit_v10.train_pfdelta_task11 import (
     candidate_resume_dirs,
-    default_out_dir,
+    is_persistent_drive_path,
+    resolve_out_dir,
     resolve_resume_checkpoint,
     set_seed,
 )
@@ -677,8 +678,11 @@ def run_diagnostics(
 ) -> dict[str, Any]:
     fraction = parse_data_fraction() if fraction is None else float(fraction)
     device_t = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-    out_dir = Path(out_dir) if out_dir is not None else default_out_dir(fraction)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = resolve_out_dir(
+        out_dir,
+        fraction,
+        purpose="PI-GNN–GRIT diagnostics",
+    )
     diag_dir = out_dir / "diagnostics"
     diag_dir.mkdir(parents=True, exist_ok=True)
 
@@ -688,7 +692,8 @@ def run_diagnostics(
         f"batch={batch_size} micro={micro_batch} lambda_phys={lambda_physics}",
         flush=True,
     )
-    print(f"[piggn-diag] out -> {out_dir.resolve()}", flush=True)
+    out_note = "Drive" if is_persistent_drive_path(out_dir) else "local"
+    print(f"[piggn-diag] out -> {out_dir.resolve()}  ({out_note})", flush=True)
 
     data_root = resolve_data_root()
     train_split = load_train_split(data_root, fraction)
