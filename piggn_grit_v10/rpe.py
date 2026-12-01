@@ -1,13 +1,26 @@
-"""Fixed six-channel spectral RPE from full Ybus (Version 1.0)."""
+"""Spectral RPE from full Ybus (A0–A3 variants).
+
+Variants (``rpe_variant``):
+  A0 — original raw 6-ch Moore–Penrose RPE (Re/Im of Z, Z^H Z, Z Z^H)
+  A1 — same 6-ch + channel-wise standardization (train μ,s)
+  A2 — spectrally separated (dom+rem) 12-ch + standardization  [default]
+  A3 — fractional spectral weighting α on 6-ch + standardization
+
+SVD uses Y = U Σ V^H; Z = V Σ† U^H. Singular values for A2 are sorted
+**increasing** so σ_1 is the smallest retained mode (largest 1/σ in Z).
+Degenerate groups stay with the dominant band. No nonzero retained mode
+is discarded: Z_dom + Z_rem = Z (and same for Z^H Z / Z Z^H) up to tol.
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
-# Channel order matches ``compute_spectral_rpe`` stack (and ``layers.RPE_DIM=6``).
-# Names mirror TPGT ``RPE_FEATURE_NAMES`` so ablation JSON/logs stay comparable.
+# Legacy 6-channel names (A0/A1/A3). Ablation/diagnostics use
+# ``rpe_feature_names_for_variant`` for the active width.
 RPE_FEATURE_NAMES: tuple[str, ...] = (
     "Z_Re",
     "Z_Im",
@@ -16,51 +29,396 @@ RPE_FEATURE_NAMES: tuple[str, ...] = (
     "ZZH_Re",
     "ZZH_Im",
 )
+RPE_FEATURE_NAMES_12: tuple[str, ...] = (
+    "Z_dom_Re",
+    "Z_dom_Im",
+    "Z_rem_Re",
+    "Z_rem_Im",
+    "RII_dom_Re",
+    "RII_dom_Im",
+    "RII_rem_Re",
+    "RII_rem_Im",
+    "RVV_dom_Re",
+    "RVV_dom_Im",
+    "RVV_rem_Re",
+    "RVV_rem_Im",
+)
+# Legacy constant: A0/A1/A3 width. Prefer ``rpe_channels_for_variant``.
 RPE_DIM = len(RPE_FEATURE_NAMES)
 
+RPE_VARIANTS = frozenset({"a0", "a1", "a2", "a3"})
+DEFAULT_RPE_VARIANT = "a2"
+DEFAULT_RPE_ALPHA = 0.5
+DEFAULT_SVD_RCOND = 1e-12
+DEFAULT_DOM_TOL = 1e-8
 
-def compute_spectral_rpe(ybus: np.ndarray, rcond: float = 1e-12) -> np.ndarray:
-    """Moore–Penrose pseudoinverse RPE: stack Re/Im of Z, Z^H Z, Z Z^H."""
-    ybus = np.asarray(ybus, dtype=np.complex128)
+_ACTIVE_VARIANT = DEFAULT_RPE_VARIANT
+_ACTIVE_ALPHA = DEFAULT_RPE_ALPHA
+
+
+def normalize_rpe_variant(variant: str | None) -> str:
+    v = (variant or DEFAULT_RPE_VARIANT).strip().lower()
+    if v not in RPE_VARIANTS:
+        raise ValueError(f"rpe_variant must be one of {sorted(RPE_VARIANTS)}, got {variant!r}")
+    return v
+
+
+def rpe_channels_for_variant(variant: str | None = None) -> int:
+    v = normalize_rpe_variant(variant)
+    return 12 if v == "a2" else 6
+
+
+def rpe_feature_names_for_variant(variant: str | None = None) -> tuple[str, ...]:
+    v = normalize_rpe_variant(variant)
+    return RPE_FEATURE_NAMES_12 if v == "a2" else RPE_FEATURE_NAMES
+
+
+def variant_uses_standardization(variant: str | None = None) -> bool:
+    return normalize_rpe_variant(variant) in ("a1", "a2", "a3")
+
+
+def configure_rpe(variant: str | None = None, alpha: float | None = None) -> tuple[str, float, int]:
+    """Set process-wide active RPE variant (used by graph builders / ablation names)."""
+    global _ACTIVE_VARIANT, _ACTIVE_ALPHA
+    _ACTIVE_VARIANT = normalize_rpe_variant(variant)
+    if alpha is not None:
+        _ACTIVE_ALPHA = float(alpha)
+    return _ACTIVE_VARIANT, _ACTIVE_ALPHA, rpe_channels_for_variant(_ACTIVE_VARIANT)
+
+
+def active_rpe_variant() -> str:
+    return _ACTIVE_VARIANT
+
+
+def active_rpe_alpha() -> float:
+    return float(_ACTIVE_ALPHA)
+
+
+def active_rpe_dim() -> int:
+    return rpe_channels_for_variant(_ACTIVE_VARIANT)
+
+
+def active_rpe_feature_names() -> tuple[str, ...]:
+    return rpe_feature_names_for_variant(_ACTIVE_VARIANT)
+
+
+def _stack_complex_channels(*mats: np.ndarray) -> np.ndarray:
+    parts: list[np.ndarray] = []
+    for m in mats:
+        parts.append(m.real)
+        parts.append(m.imag)
+    return np.stack(parts, axis=-1).astype(np.float32)
+
+
+def _pinv_rpe_six(ybus: np.ndarray, rcond: float) -> np.ndarray:
+    """Original A0 construction via ``np.linalg.pinv``."""
     z = np.linalg.pinv(ybus, rcond=rcond)
-    r_vi = z
     r_ii = z.conj().T @ z
     r_vv = z @ z.conj().T
-    r = np.stack(
-        [
-            r_vi.real,
-            r_vi.imag,
-            r_ii.real,
-            r_ii.imag,
-            r_vv.real,
-            r_vv.imag,
-        ],
-        axis=-1,
-    )
-    if r.shape[-1] != RPE_DIM:
-        raise RuntimeError(f"spectral RPE last-dim {r.shape[-1]} != RPE_DIM={RPE_DIM}")
+    return _stack_complex_channels(z, r_ii, r_vv)
+
+
+def ybus_svd_factors(
+    ybus: np.ndarray,
+    *,
+    rcond: float = DEFAULT_SVD_RCOND,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return retained (U, s, V, mask) for Y ≈ U diag(s) V^H with s descending.
+
+    Modes with ``s <= rcond * s_max`` are dropped (same spirit as ``pinv``).
+    ``V`` has orthonormal columns (right singular vectors).
+    """
+    y = np.asarray(ybus, dtype=np.complex128)
+    u, s, vh = np.linalg.svd(y, full_matrices=False)
+    if s.size == 0:
+        n = y.shape[0]
+        empty_u = np.zeros((n, 0), dtype=np.complex128)
+        empty_v = np.zeros((n, 0), dtype=np.complex128)
+        return empty_u, np.zeros(0, dtype=np.float64), empty_v, np.zeros(0, dtype=bool)
+    s_max = float(s[0]) if s.size else 0.0
+    thresh = float(rcond) * s_max
+    keep = s > thresh
+    u_k = u[:, keep]
+    s_k = s[keep].astype(np.float64)
+    v_k = vh[keep, :].conj().T  # columns = right singular vectors
+    return u_k, s_k, v_k, keep
+
+
+def _dominant_mask_ascending(s_asc: np.ndarray, tol: float = DEFAULT_DOM_TOL) -> np.ndarray:
+    """Boolean mask over ascending singular values: dominant band = smallest σ group."""
+    if s_asc.size == 0:
+        return np.zeros(0, dtype=bool)
+    s0 = float(s_asc[0])
+    # Relative equality within tol; keep degeneracy with the dominant (smallest) band.
+    return np.abs(s_asc - s0) <= float(tol) * max(s0, 1.0)
+
+
+def spectral_split_matrices(
+    ybus: np.ndarray,
+    *,
+    rcond: float = DEFAULT_SVD_RCOND,
+    dom_tol: float = DEFAULT_DOM_TOL,
+) -> dict[str, Any]:
+    """Build Z / RII / RVV and their dom/rem splits from SVD of Y.
+
+    Singular values are processed in **increasing** order so σ_1 is the
+    smallest retained mode (largest 1/σ contribution to Z).
+    """
+    u, s_desc, v, _keep = ybus_svd_factors(ybus, rcond=rcond)
+    n = int(np.asarray(ybus).shape[0])
+    if s_desc.size == 0:
+        z = np.zeros((n, n), dtype=np.complex128)
+        zero = z.copy()
+        return {
+            "U": u,
+            "s": s_desc,
+            "V": v,
+            "s_asc": s_desc,
+            "dom_mask": np.zeros(0, dtype=bool),
+            "Z": z,
+            "Z_dom": zero,
+            "Z_rem": zero,
+            "RII": zero,
+            "RII_dom": zero,
+            "RII_rem": zero,
+            "RVV": zero,
+            "RVV_dom": zero,
+            "RVV_rem": zero,
+        }
+
+    order = np.argsort(s_desc)  # ascending
+    s_asc = s_desc[order]
+    u_asc = u[:, order]
+    v_asc = v[:, order]
+    dom = _dominant_mask_ascending(s_asc, tol=dom_tol)
+    rem = ~dom
+
+    inv = 1.0 / s_asc
+    inv2 = inv * inv
+
+    def _accum(u_cols: np.ndarray, v_cols: np.ndarray, coeffs: np.ndarray) -> np.ndarray:
+        # Z = sum_k c_k v_k u_k^H
+        if coeffs.size == 0:
+            return np.zeros((n, n), dtype=np.complex128)
+        return (v_cols * coeffs.reshape(1, -1)) @ u_cols.conj().T
+
+    def _accum_uu(u_cols: np.ndarray, coeffs: np.ndarray) -> np.ndarray:
+        # RII = sum_k c_k u_k u_k^H
+        if coeffs.size == 0:
+            return np.zeros((n, n), dtype=np.complex128)
+        return (u_cols * coeffs.reshape(1, -1)) @ u_cols.conj().T
+
+    def _accum_vv(v_cols: np.ndarray, coeffs: np.ndarray) -> np.ndarray:
+        if coeffs.size == 0:
+            return np.zeros((n, n), dtype=np.complex128)
+        return (v_cols * coeffs.reshape(1, -1)) @ v_cols.conj().T
+
+    z = _accum(u_asc, v_asc, inv)
+    z_dom = _accum(u_asc[:, dom], v_asc[:, dom], inv[dom])
+    z_rem = _accum(u_asc[:, rem], v_asc[:, rem], inv[rem])
+
+    rii = _accum_uu(u_asc, inv2)
+    rii_dom = _accum_uu(u_asc[:, dom], inv2[dom])
+    rii_rem = _accum_uu(u_asc[:, rem], inv2[rem])
+
+    rvv = _accum_vv(v_asc, inv2)
+    rvv_dom = _accum_vv(v_asc[:, dom], inv2[dom])
+    rvv_rem = _accum_vv(v_asc[:, rem], inv2[rem])
+
+    return {
+        "U": u_asc,
+        "s": s_desc,
+        "V": v_asc,
+        "s_asc": s_asc,
+        "dom_mask": dom,
+        "Z": z,
+        "Z_dom": z_dom,
+        "Z_rem": z_rem,
+        "RII": rii,
+        "RII_dom": rii_dom,
+        "RII_rem": rii_rem,
+        "RVV": rvv,
+        "RVV_dom": rvv_dom,
+        "RVV_rem": rvv_rem,
+    }
+
+
+def fractional_spectral_matrices(
+    ybus: np.ndarray,
+    *,
+    alpha: float = DEFAULT_RPE_ALPHA,
+    rcond: float = DEFAULT_SVD_RCOND,
+) -> dict[str, np.ndarray]:
+    """Z_α = V (Σ†)^α U^H ; RII_α = U (Σ†)^{2α} U^H ; RVV_α = V (Σ†)^{2α} V^H."""
+    u, s, v, _ = ybus_svd_factors(ybus, rcond=rcond)
+    n = int(np.asarray(ybus).shape[0])
+    if s.size == 0:
+        z = np.zeros((n, n), dtype=np.complex128)
+        return {"Z": z, "RII": z.copy(), "RVV": z.copy(), "s": s, "U": u, "V": v}
+    inv_a = np.power(1.0 / s, float(alpha))
+    inv_2a = inv_a * inv_a
+    z = (v * inv_a.reshape(1, -1)) @ u.conj().T
+    rii = (u * inv_2a.reshape(1, -1)) @ u.conj().T
+    rvv = (v * inv_2a.reshape(1, -1)) @ v.conj().T
+    return {"Z": z, "RII": rii, "RVV": rvv, "s": s, "U": u, "V": v}
+
+
+def compute_spectral_rpe(
+    ybus: np.ndarray,
+    rcond: float = DEFAULT_SVD_RCOND,
+    *,
+    variant: str | None = None,
+    alpha: float | None = None,
+    dom_tol: float = DEFAULT_DOM_TOL,
+) -> np.ndarray:
+    """Build raw spectral RPE ``(N, N, C)`` for the requested variant (no standardization)."""
+    ybus = np.asarray(ybus, dtype=np.complex128)
+    v = normalize_rpe_variant(variant if variant is not None else _ACTIVE_VARIANT)
+    a = float(alpha if alpha is not None else _ACTIVE_ALPHA)
+
+    if v in ("a0", "a1"):
+        r = _pinv_rpe_six(ybus, rcond=rcond)
+    elif v == "a2":
+        parts = spectral_split_matrices(ybus, rcond=rcond, dom_tol=dom_tol)
+        r = _stack_complex_channels(
+            parts["Z_dom"],
+            parts["Z_rem"],
+            parts["RII_dom"],
+            parts["RII_rem"],
+            parts["RVV_dom"],
+            parts["RVV_rem"],
+        )
+    else:  # a3
+        parts = fractional_spectral_matrices(ybus, alpha=a, rcond=rcond)
+        r = _stack_complex_channels(parts["Z"], parts["RII"], parts["RVV"])
+
+    want = rpe_channels_for_variant(v)
+    if r.shape[-1] != want:
+        raise RuntimeError(f"spectral RPE last-dim {r.shape[-1]} != expected {want} for {v}")
+    if not np.isfinite(r).all():
+        raise RuntimeError(f"non-finite spectral RPE for variant={v}")
     return r.astype(np.float32)
 
 
 @dataclass
 class RpeNormStats:
-    """Channel-wise mean/std over training graphs (6 channels)."""
+    """Channel-wise mean/std over training graphs (C channels)."""
 
-    mean: np.ndarray  # (6,)
-    std: np.ndarray  # (6,)
+    mean: np.ndarray  # (C,)
+    std: np.ndarray  # (C,)
+
+    @property
+    def n_channels(self) -> int:
+        return int(self.mean.shape[0])
 
     def apply(self, r: np.ndarray, eps: float = 1e-8) -> np.ndarray:
-        out = (r - self.mean.reshape(1, 1, 6)) / (self.std.reshape(1, 1, 6) + eps)
+        c = self.n_channels
+        if r.shape[-1] != c:
+            raise ValueError(f"RPE last-dim {r.shape[-1]} != norm channels {c}")
+        denom = np.maximum(self.std.reshape(1, 1, c), eps)
+        out = (r - self.mean.reshape(1, 1, c)) / denom
         return out.astype(np.float32)
 
 
 def fit_rpe_norm_stats(rpe_list: list[np.ndarray], eps: float = 1e-8) -> RpeNormStats:
-    """Fit μ, σ per channel from a list of raw RPE tensors (N,N,6)."""
-    flat = np.concatenate([r.reshape(-1, 6) for r in rpe_list], axis=0)
+    """Fit μ, σ per channel from a list of raw RPE tensors (N,N,C)."""
+    if not rpe_list:
+        raise ValueError("fit_rpe_norm_stats requires at least one RPE tensor")
+    c = int(rpe_list[0].shape[-1])
+    flat = np.concatenate([r.reshape(-1, c) for r in rpe_list], axis=0)
     mean = flat.mean(axis=0)
     std = flat.std(axis=0)
     std = np.maximum(std, eps)
     return RpeNormStats(mean=mean.astype(np.float32), std=std.astype(np.float32))
+
+
+def spectral_energy_diagnostics(
+    ybus: np.ndarray,
+    *,
+    rcond: float = DEFAULT_SVD_RCOND,
+    dom_tol: float = DEFAULT_DOM_TOL,
+    energy_thresh: float = 0.99,
+) -> dict[str, Any]:
+    """Singular-value energy distribution + effective rank for reporting."""
+    parts = spectral_split_matrices(ybus, rcond=rcond, dom_tol=dom_tol)
+    s_asc = np.asarray(parts["s_asc"], dtype=np.float64)
+    if s_asc.size == 0:
+        return {
+            "n_modes": 0,
+            "n_dom": 0,
+            "energy_frac_dom_inv": float("nan"),
+            "energy_frac_dom_inv2": float("nan"),
+            "effective_rank_inv": float("nan"),
+            "effective_rank_s": float("nan"),
+            "s_min": float("nan"),
+            "s_max": float("nan"),
+            "recon_err_Z": float("nan"),
+            "recon_err_RII": float("nan"),
+            "recon_err_RVV": float("nan"),
+        }
+    inv = 1.0 / s_asc
+    inv2 = inv * inv
+    e_inv = inv**2
+    e_inv2 = inv2**2
+    dom = parts["dom_mask"]
+    frac_dom_inv = float(e_inv[dom].sum() / max(e_inv.sum(), 1e-30))
+    frac_dom_inv2 = float(e_inv2[dom].sum() / max(e_inv2.sum(), 1e-30))
+
+    def _eff_rank(w: np.ndarray) -> float:
+        w = np.asarray(w, dtype=np.float64)
+        w = w[w > 0]
+        if w.size == 0:
+            return float("nan")
+        p = w / w.sum()
+        return float(np.exp(-(p * np.log(p + 1e-30)).sum()))
+
+    # Participation count for cumulative energy of (1/σ)^2.
+    order = np.argsort(e_inv)[::-1]
+    cume = np.cumsum(e_inv[order]) / max(e_inv.sum(), 1e-30)
+    n_eff_energy = int(np.searchsorted(cume, energy_thresh) + 1)
+
+    z_err = float(np.max(np.abs(parts["Z_dom"] + parts["Z_rem"] - parts["Z"])))
+    rii_err = float(np.max(np.abs(parts["RII_dom"] + parts["RII_rem"] - parts["RII"])))
+    rvv_err = float(np.max(np.abs(parts["RVV_dom"] + parts["RVV_rem"] - parts["RVV"])))
+    return {
+        "n_modes": int(s_asc.size),
+        "n_dom": int(dom.sum()),
+        "energy_frac_dom_inv": frac_dom_inv,
+        "energy_frac_dom_inv2": frac_dom_inv2,
+        "effective_rank_inv": _eff_rank(e_inv),
+        "effective_rank_s": _eff_rank(s_asc**2),
+        "n_modes_for_energy": n_eff_energy,
+        "energy_thresh": float(energy_thresh),
+        "s_min": float(s_asc[0]),
+        "s_max": float(s_asc[-1]),
+        "recon_err_Z": z_err,
+        "recon_err_RII": rii_err,
+        "recon_err_RVV": rvv_err,
+    }
+
+
+def channel_stats_report(rpe: np.ndarray, names: tuple[str, ...] | None = None) -> list[dict[str, float]]:
+    """Per-channel mean/std/min/max for pre/post-norm reporting."""
+    r = np.asarray(rpe)
+    c = int(r.shape[-1])
+    if names is None:
+        names = RPE_FEATURE_NAMES_12 if c == 12 else RPE_FEATURE_NAMES
+    rows: list[dict[str, float]] = []
+    for i in range(c):
+        plane = r[..., i].ravel()
+        name = names[i] if i < len(names) else f"ch{i}"
+        rows.append(
+            {
+                "name": name,
+                "channel": float(i),
+                "mean": float(plane.mean()),
+                "std": float(plane.std()),
+                "min": float(plane.min()),
+                "max": float(plane.max()),
+                "abs_max": float(np.max(np.abs(plane))),
+            }
+        )
+    return rows
 
 
 def check_moore_penrose(ybus: np.ndarray, z: np.ndarray, atol: float = 1e-3) -> dict[str, float]:

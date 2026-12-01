@@ -16,7 +16,12 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from piggn_grit_v10.rpe import RpeNormStats, compute_spectral_rpe
+from piggn_grit_v10.rpe import (
+    RpeNormStats,
+    active_rpe_alpha,
+    active_rpe_variant,
+    compute_spectral_rpe,
+)
 
 # Bus types: 0=PQ, 1=PV, 2=Slack (MATPOWER 1/2/3).
 TYPE_PQ = 0
@@ -37,7 +42,7 @@ class PowerFlowGraph:
     edge_index: torch.Tensor  # (2, E) directed series (both ways) + shunt (both ways)
     edge_attr: torch.Tensor  # (E, 2) raw [g, b]
     ybus: torch.Tensor  # (N, N) complex64
-    spectral_rpe: torch.Tensor  # (N, N, 6) float32 (possibly channel-normalized)
+    spectral_rpe: torch.Tensor  # (N, N, C) float32; C=6 (A0/A1/A3) or 12 (A2)
     island_mask: torch.Tensor  # (N, N) bool
     ground_index: int  # always num_buses
 
@@ -169,6 +174,8 @@ def graph_from_matpower_case(
     dtype: torch.dtype = torch.float32,
     rcond: float = 1e-12,
     rpe_norm: RpeNormStats | None = None,
+    rpe_variant: str | None = None,
+    rpe_alpha: float | None = None,
 ) -> PowerFlowGraph:
     from pypower.makeYbus import makeYbus
     from pypower.ext2int import ext2int
@@ -213,7 +220,9 @@ def graph_from_matpower_case(
     ybus_np = np.asarray(ybus.todense())
     island = build_island_mask(ybus_np)
 
-    rpe_raw = compute_spectral_rpe(ybus_np, rcond=rcond)
+    variant = rpe_variant if rpe_variant is not None else active_rpe_variant()
+    alpha = rpe_alpha if rpe_alpha is not None else active_rpe_alpha()
+    rpe_raw = compute_spectral_rpe(ybus_np, rcond=rcond, variant=variant, alpha=alpha)
     rpe = rpe_norm.apply(rpe_raw) if rpe_norm is not None else rpe_raw
 
     g_sh, b_sh = _aggregate_shunt_admittance(bus, branch, base_mva)

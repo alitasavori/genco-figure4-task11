@@ -21,7 +21,12 @@ from piggn_grit_v10.periodic_diagnostics import (  # noqa: E402
     is_periodic_diag_epoch,
     run_periodic_diagnostics,
 )
-from piggn_grit_v10.rpe import RPE_DIM, RPE_FEATURE_NAMES  # noqa: E402
+from piggn_grit_v10.rpe import (  # noqa: E402
+    RPE_DIM,
+    RPE_FEATURE_NAMES,
+    configure_rpe,
+    rpe_channels_for_variant,
+)
 from piggn_grit_v10.rpe_ablation import (  # noqa: E402
     collect_rpe_channel_ablation,
     format_rpe_effectiveness_diagnostics,
@@ -51,19 +56,22 @@ def test_periodic_diag_cadence():
 
 def test_rpe_feature_names_match_dim():
     assert len(RPE_FEATURE_NAMES) == RPE_DIM == 6
+    assert rpe_channels_for_variant("a2") == 12
+    assert rpe_channels_for_variant("a0") == 6
 
 
 @pytest.fixture(scope="module")
 def tiny_caches(tmp_path_factory):
     """Build two tiny GraphTopologyCache-like adapters from case57 if pypower present."""
     pytest.importorskip("pypower")
+    configure_rpe("a2")
     from piggn_grit_v10.graph import graph_from_matpower_case
     from pypower.case57 import case57
     from pypower.runpf import runpf
 
     mpc, ok = runpf(case57())
     assert ok
-    g = graph_from_matpower_case(mpc)
+    g = graph_from_matpower_case(mpc, rpe_variant="a2")
 
     # Minimal fake Split / cache for ablation + periodic smoke.
     class _Net:
@@ -97,34 +105,40 @@ def tiny_caches(tmp_path_factory):
 
     split = _Split(g, n=8)
     device = torch.device("cpu")
-    cache = GraphTopologyCache(split, device, rpe_norm=None)
+    cache = GraphTopologyCache(split, device, rpe_norm=None, rpe_variant="a2")
     return cache, cache
 
 
-def test_rpe_ablation_six_channels(tiny_caches):
+def test_rpe_ablation_all_channels(tiny_caches):
     cache, _ = tiny_caches
-    model = PiGnnGritV10()
+    configure_rpe("a2")
+    from piggn_grit_v10.model import PiGnnGritConfig
+
+    model = PiGnnGritV10(PiGnnGritConfig(rpe_dim=12))
     model.eval()
     indices = np.arange(min(4, cache.split.count), dtype=np.int64)
     baseline, rows = collect_rpe_channel_ablation(
         model, cache, indices, eval_batch=2, lambda_physics=1.0
     )
-    assert len(rows) == 6
+    assert len(rows) == 12
     assert "pbl_mean" in baseline
     assert "L_phys_mse" in baseline
     assert "channel_l2" in rows[0]
     # total_loss must be L_sup + λ L_phys, not an alias of state_mse.
     assert abs(baseline["total_loss"] - (baseline["state_mse"] + baseline["L_phys_mse"])) < 1e-6
-    weights = pair_encoder_input_weight_norms(model)
+    weights = pair_encoder_input_weight_norms(model, cache=cache)
     text = format_rpe_effectiveness_diagnostics(weights, baseline, rows)
     assert "zero-ablation" in text
-    assert "Z_Re" in text
+    assert "Z_dom_Re" in text
     assert "L_sup+λL_phys" in text
 
 
 def test_periodic_diagnostics_schema(tiny_caches, tmp_path):
     train_cache, val_cache = tiny_caches
-    model = PiGnnGritV10()
+    configure_rpe("a2")
+    from piggn_grit_v10.model import PiGnnGritConfig
+
+    model = PiGnnGritV10(PiGnnGritConfig(rpe_dim=12))
     scales = {"P": 1.0, "Q": 1.0, "V": 1.0, "theta": 1.0}
     report = run_periodic_diagnostics(
         model=model,

@@ -27,7 +27,14 @@ from piggn_grit_v10.losses import (
 )
 from piggn_grit_v10.metrics import nodal_power_residual, pbl_per_bus
 from piggn_grit_v10.model import PiGnnGritV10
-from piggn_grit_v10.rpe import RPE_DIM, RPE_FEATURE_NAMES, compute_spectral_rpe
+from piggn_grit_v10.rpe import (
+    RPE_DIM,
+    RPE_FEATURE_NAMES,
+    active_rpe_feature_names,
+    channel_stats_report,
+    compute_spectral_rpe,
+    spectral_energy_diagnostics,
+)
 from piggn_grit_v10.task11_data import GraphTopologyCache
 
 DIAG_SUBSET_N = 256
@@ -756,22 +763,30 @@ def d9_rpe_pair(model: PiGnnGritV10, cache: GraphTopologyCache, *, eval_batch: i
     order = np.arange(min(cache.split.count, 2))
     static, x0, _ = next(cache.iter_same_topo_batches(order, min(2, max(order.size, 1))))
     rpe = static.spectral_rpe
+    n_ch = int(rpe.shape[-1])
+    variant = getattr(cache, "rpe_variant", None)
+    alpha = float(getattr(cache, "rpe_alpha", 0.5))
+    names = list(active_rpe_feature_names())
+    if len(names) != n_ch:
+        names = [f"ch{i}" for i in range(n_ch)]
     ch_stats = []
-    for c, name in enumerate(RPE_FEATURE_NAMES):
+    for c, name in enumerate(names):
         plane = rpe[..., c]
         ch_stats.append({"name": name, "channel": c, **_summarize(plane.detach().cpu().numpy().ravel())})
     # Independent Ybus recompute check (first network).
     ybus_np = static.ybus.detach().cpu().numpy().astype(np.complex128)
-    rpe_indep = compute_spectral_rpe(ybus_np)
+    rpe_indep = compute_spectral_rpe(ybus_np, variant=variant, alpha=alpha)
     # Compare shapes / finite; if cache applied rpe_norm, magnitudes differ — report correlation per channel.
     corr = []
-    for c in range(RPE_DIM):
+    for c in range(min(n_ch, int(rpe_indep.shape[-1]))):
         a = rpe[..., c].detach().cpu().numpy().ravel()
         b = rpe_indep[..., c].ravel()
         if a.std() < 1e-12 or b.std() < 1e-12:
             corr.append(float("nan"))
         else:
             corr.append(float(np.corrcoef(a, b)[0, 1]))
+    spectral = spectral_energy_diagnostics(ybus_np)
+    pre_stats = channel_stats_report(rpe_indep, tuple(names))
     _pred, extras = model.forward_batch(
         x0=x0[:1],
         types=static.types,
@@ -816,7 +831,12 @@ def d9_rpe_pair(model: PiGnnGritV10, cache: GraphTopologyCache, *, eval_batch: i
         else float("nan")
     )
     return {
+        "rpe_variant": variant,
+        "rpe_alpha": alpha,
+        "rpe_channels": n_ch,
         "channel_stats": ch_stats,
+        "channel_stats_pre_norm_recompute": pre_stats,
+        "spectral_energy": spectral,
         "ybus_recompute_channel_corr": corr,
         "r_fixed_norm": extras.get("r_fixed_norm"),
         "layer_pair_dominance": layer_pair,

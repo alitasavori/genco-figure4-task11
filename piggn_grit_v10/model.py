@@ -8,7 +8,8 @@ import torch
 import torch.nn as nn
 
 from piggn_grit_v10.graph import TYPE_PQ, TYPE_PV, TYPE_SLACK, PowerFlowGraph
-from piggn_grit_v10.layers import CompositeLayer, MlpGelu, RPE_DIM
+from piggn_grit_v10.layers import CompositeLayer, MlpGelu
+from piggn_grit_v10.rpe import DEFAULT_RPE_VARIANT, active_rpe_dim, rpe_channels_for_variant
 
 
 @dataclass
@@ -18,6 +19,12 @@ class PiGnnGritConfig:
     d_p: int = 128
     k_layers: int = 3
     heads: int = 8
+    # Input RPE width (6 for A0/A1/A3, 12 for A2). Default follows active/default variant.
+    rpe_dim: int = 0
+
+    def __post_init__(self) -> None:
+        if int(self.rpe_dim) <= 0:
+            self.rpe_dim = int(active_rpe_dim() or rpe_channels_for_variant(DEFAULT_RPE_VARIANT))
 
     @property
     def d_h(self) -> int:
@@ -29,15 +36,18 @@ class PiGnnGritV10(nn.Module):
         super().__init__()
         self.cfg = config or PiGnnGritConfig()
         d = self.cfg.d
+        rpe_dim = int(self.cfg.rpe_dim)
         self.enc_pq = MlpGelu(4, d, hidden=d, layers=2)
         self.enc_pv = MlpGelu(4, d, hidden=d, layers=2)
         self.enc_slack = MlpGelu(4, d, hidden=d, layers=2)
         self.enc_ground = MlpGelu(2, d, hidden=d, layers=2)
         self.enc_edge = MlpGelu(2, self.cfg.d_e, hidden=self.cfg.d_e, layers=2)
-        self.enc_pair = MlpGelu(RPE_DIM, self.cfg.d_p, hidden=self.cfg.d_p, layers=2)
+        self.enc_pair = MlpGelu(rpe_dim, self.cfg.d_p, hidden=self.cfg.d_p, layers=2)
         self.layers = nn.ModuleList(
             [
-                CompositeLayer(d, self.cfg.d_e, self.cfg.d_p, self.cfg.heads, self.cfg.d_h)
+                CompositeLayer(
+                    d, self.cfg.d_e, self.cfg.d_p, self.cfg.heads, self.cfg.d_h, rpe_dim=rpe_dim
+                )
                 for _ in range(self.cfg.k_layers)
             ]
         )

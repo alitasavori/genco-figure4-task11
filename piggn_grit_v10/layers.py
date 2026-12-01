@@ -13,7 +13,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from piggn_grit_v10.rpe import RPE_DIM
+from piggn_grit_v10.rpe import RPE_DIM, active_rpe_dim
 
 NUM_TYPE_PAIRS = 9
 
@@ -191,10 +191,22 @@ class TypePairGrit(nn.Module):
 
 
 class CompositeLayer(nn.Module):
-    def __init__(self, d: int, d_e: int, d_p: int, heads: int, d_h: int) -> None:
+    def __init__(
+        self,
+        d: int,
+        d_e: int,
+        d_p: int,
+        heads: int,
+        d_h: int,
+        *,
+        rpe_dim: int | None = None,
+    ) -> None:
         super().__init__()
+        # Only input RPE width changes across A0–A3; GRIT math is otherwise unchanged.
+        c = int(rpe_dim) if rpe_dim is not None else int(active_rpe_dim() or RPE_DIM)
+        self.rpe_dim = c
         self.mpnn = OneHopMpnn(d, d_e)
-        self.grit = TypePairGrit(d, d_p, heads, d_h, d_p + RPE_DIM)
+        self.grit = TypePairGrit(d, d_p, heads, d_h, d_p + c)
         self.norm = nn.LayerNorm(d)
 
     def forward(

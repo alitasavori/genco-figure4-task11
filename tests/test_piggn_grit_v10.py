@@ -13,9 +13,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from piggn_grit_v10 import (  # noqa: E402
+    PiGnnGritConfig,
     PiGnnGritV10,
     check_moore_penrose,
     compute_spectral_rpe,
+    configure_rpe,
     graph_from_matpower_case,
     pbl_stats,
     power_physics_loss,
@@ -36,13 +38,21 @@ def case57_graph():
     from pypower.case57 import case57
     from pypower.runpf import runpf
 
+    configure_rpe("a2")
     mpc, ok = runpf(case57())
     assert ok
-    return graph_from_matpower_case(mpc)
+    g = graph_from_matpower_case(mpc, rpe_variant="a2")
+    assert g.spectral_rpe.shape[-1] == 12
+    return g
+
+
+def _model_a2() -> PiGnnGritV10:
+    configure_rpe("a2")
+    return PiGnnGritV10(PiGnnGritConfig(rpe_dim=12))
 
 
 def test_forward_shape(case57_graph):
-    model = PiGnnGritV10()
+    model = _model_a2()
     out = model(case57_graph)
     assert out.shape == (57, 4)
     assert torch.isfinite(out).all()
@@ -51,7 +61,7 @@ def test_forward_shape(case57_graph):
 
 
 def test_forward_batch_matches_single(case57_graph):
-    model = PiGnnGritV10()
+    model = _model_a2()
     model.eval()
     g = case57_graph
     x0 = torch.stack([g.x0, g.x0 * 0.99 + 0.01], dim=0)
@@ -85,12 +95,16 @@ def test_forward_batch_matches_single(case57_graph):
 
 def test_rpe_moore_penrose(case57_graph):
     y = case57_graph.ybus.cpu().numpy().astype(np.complex128)
-    r = compute_spectral_rpe(y)
+    r = compute_spectral_rpe(y, variant="a0")
+    assert r.shape[-1] == 6
     z = np.linalg.pinv(y)
     res = check_moore_penrose(y, z)
     assert res["YZY"] < 1e-2
     assert res["ZYZ"] < 1e-2
     assert np.isfinite(r).all()
+    r12 = compute_spectral_rpe(y, variant="a2")
+    assert r12.shape[-1] == 12
+    assert np.isfinite(r12).all()
 
 
 def test_physics_loss_at_solution(case57_graph):
@@ -104,7 +118,7 @@ def test_pbl_at_solution(case57_graph):
 
 
 def test_ground_embedding_fixed(case57_graph):
-    model = PiGnnGritV10()
+    model = _model_a2()
     h_g0 = model.enc_ground(case57_graph.x0.new_tensor([0.0, 0.0]))
     h = model.encode_nodes(case57_graph.x0, case57_graph.types)
     h = torch.cat([h, h_g0.unsqueeze(0)], dim=0)
@@ -127,7 +141,7 @@ def test_ground_embedding_fixed(case57_graph):
 
 
 def test_specified_quantities_preserved(case57_graph):
-    model = PiGnnGritV10()
+    model = _model_a2()
     x0 = case57_graph.x0
     out = model(case57_graph)
     types = case57_graph.types
@@ -141,7 +155,7 @@ def test_specified_quantities_preserved(case57_graph):
 
 
 def test_physics_gradients(case57_graph):
-    model = PiGnnGritV10()
+    model = _model_a2()
     out = model(case57_graph)
     loss = supervised_loss(out, case57_graph.target, case57_graph.types) + power_physics_loss(
         out, case57_graph.ybus

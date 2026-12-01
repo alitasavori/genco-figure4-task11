@@ -11,7 +11,13 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from piggn_grit_v10 import PiGnnGritV10, graph_from_matpower_case, power_physics_loss  # noqa: E402
+from piggn_grit_v10 import (  # noqa: E402
+    PiGnnGritConfig,
+    PiGnnGritV10,
+    configure_rpe,
+    graph_from_matpower_case,
+    power_physics_loss,
+)
 from piggn_grit_v10.diag_physics_grads import (  # noqa: E402
     check_decode_known_slots,
     check_physics_grad_wrt_params,
@@ -31,9 +37,15 @@ def _case57_graph():
     from pypower.case57 import case57
     from pypower.runpf import runpf
 
+    configure_rpe("a2")
     mpc, ok = runpf(case57())
     assert ok
-    return graph_from_matpower_case(mpc)
+    return graph_from_matpower_case(mpc, rpe_variant="a2")
+
+
+def _model_a2() -> PiGnnGritV10:
+    configure_rpe("a2")
+    return PiGnnGritV10(PiGnnGritConfig(rpe_dim=12))
 
 
 def test_gt_pbl_near_zero_on_matpower_solution():
@@ -45,7 +57,7 @@ def test_gt_pbl_near_zero_on_matpower_solution():
 def test_microbatch_grad_matches_full_mean():
     """Train-style micro accumulation should match one full-batch mean backward."""
     g = _case57_graph()
-    model = PiGnnGritV10()
+    model = _model_a2()
     params = [p for p in model.parameters() if p.requires_grad]
     x0 = torch.stack([g.x0, g.x0 * 0.98 + 0.02, g.x0 * 1.01 - 0.01, g.x0], dim=0)
     target = torch.stack([g.target] * 4, dim=0)
@@ -111,7 +123,7 @@ def test_physics_state_grad_matches_fd():
 def test_physics_param_grads_flow_and_match_fd():
     """A2: L_phys grads reach enc/dec/layers; FD spot-check on parameters."""
     g = _case57_graph()
-    model = PiGnnGritV10()
+    model = _model_a2()
     assert check_decode_known_slots(model, g)["pass"]
     report = check_physics_grad_wrt_params(model, g, eps=1e-4, n_param_fd=4)
     assert report["physics_param_grads_nonzero"]
@@ -125,7 +137,7 @@ def test_physics_param_grads_flow_and_match_fd():
 
 def test_physics_gradient_verification_suite():
     g = _case57_graph()
-    model = PiGnnGritV10()
+    model = _model_a2()
     report = run_physics_gradient_verification(model, g)
     assert report["overall_pass"], report["verdict"]
 

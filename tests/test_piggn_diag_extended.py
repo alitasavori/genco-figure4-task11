@@ -21,7 +21,8 @@ from piggn_grit_v10.diag_extended import (  # noqa: E402
 from piggn_grit_v10.diag_physics_grads import unknown_mask  # noqa: E402
 from piggn_grit_v10.graph import graph_from_matpower_case  # noqa: E402
 from piggn_grit_v10.losses import DEFAULT_SUPERVISED_SCALES  # noqa: E402
-from piggn_grit_v10.model import PiGnnGritV10  # noqa: E402
+from piggn_grit_v10.model import PiGnnGritConfig, PiGnnGritV10  # noqa: E402
+from piggn_grit_v10.rpe import configure_rpe  # noqa: E402
 from piggn_grit_v10.sweep_lambda_physics import DEFAULT_LAMBDAS  # noqa: E402
 
 
@@ -29,9 +30,15 @@ def _case57_graph():
     from pypower.case57 import case57
     from pypower.runpf import runpf
 
+    configure_rpe("a2")
     mpc, ok = runpf(case57())
     assert ok
-    return graph_from_matpower_case(mpc)
+    return graph_from_matpower_case(mpc, rpe_variant="a2")
+
+
+def _model_a2() -> PiGnnGritV10:
+    configure_rpe("a2")
+    return PiGnnGritV10(PiGnnGritConfig(rpe_dim=12))
 
 
 def test_default_lambda_grid_includes_heuristics():
@@ -89,7 +96,7 @@ def test_per_type_variable_breakdown_keys():
             x0 = x0 + 0.01 * torch.randn_like(x0)
             yield self._static, x0, tgt
 
-    model = PiGnnGritV10()
+    model = _model_a2()
     br = per_type_variable_breakdowns(
         model, _FakeCache(g), scales=dict(DEFAULT_SUPERVISED_SCALES), batch_size=4, seed=0
     )
@@ -129,7 +136,7 @@ def test_microbatch_full_precision_fp32_passes():
             tgt = torch.stack([self._g.target] * bs, dim=0)
             yield self._static, x0, tgt
 
-    model = PiGnnGritV10()
+    model = _model_a2()
     report = microbatch_grad_full_precision(
         model,
         _FakeCache(g),

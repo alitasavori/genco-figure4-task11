@@ -25,7 +25,19 @@ from piggn_grit_v10.periodic_diagnostics import (
     run_periodic_diagnostics,
     wants_periodic_diagnostics,
 )
-from piggn_grit_v10.rpe import RPE_DIM, RpeNormStats
+from piggn_grit_v10.rpe import (
+    DEFAULT_RPE_ALPHA,
+    DEFAULT_RPE_VARIANT,
+    RpeNormStats,
+    active_rpe_feature_names,
+    channel_stats_report,
+    compute_spectral_rpe,
+    configure_rpe,
+    normalize_rpe_variant,
+    rpe_channels_for_variant,
+    spectral_energy_diagnostics,
+    variant_uses_standardization,
+)
 from piggn_grit_v10.rpe_ablation import run_checkpoint_edge_feature_ablation, wants_rpe_ablation
 from piggn_grit_v10.task11_data import (
     DEFAULT_LR,
@@ -241,9 +253,9 @@ def _checkpoint_config_compatible(payload: dict, model: PiGnnGritV10) -> str | N
     if cfg is None:
         return None
     want = model.cfg
-    fields = ("d", "d_e", "d_p", "k_layers", "heads")
+    fields = ("d", "d_e", "d_p", "k_layers", "heads", "rpe_dim")
     if isinstance(cfg, PiGnnGritConfig):
-        got = {k: getattr(cfg, k) for k in fields}
+        got = {k: getattr(cfg, k, None) for k in fields}
     elif isinstance(cfg, dict):
         got = {k: cfg.get(k) for k in fields if k in cfg}
     else:
@@ -427,9 +439,14 @@ def _ensure_run_config(
     lambda_physics: float,
     seeds: tuple[int, ...],
     force: bool,
+    rpe_variant: str = DEFAULT_RPE_VARIANT,
+    rpe_alpha: float = DEFAULT_RPE_ALPHA,
+    rpe_channels: int | None = None,
 ) -> None:
-    """Refuse mixing DATA_FRACTION / batch knobs into an existing run folder."""
+    """Refuse mixing DATA_FRACTION / batch / RPE knobs into an existing run folder."""
     path = out_dir / "run_config.json"
+    variant = normalize_rpe_variant(rpe_variant)
+    channels = int(rpe_channels if rpe_channels is not None else rpe_channels_for_variant(variant))
     wanted = {
         "data_fraction": float(fraction),
         "epochs": int(epochs),
@@ -437,6 +454,10 @@ def _ensure_run_config(
         "micro_batch": int(micro_batch),
         "lambda_physics": float(lambda_physics),
         "seeds": list(seeds),
+        "rpe_variant": variant,
+        "rpe_alpha": float(rpe_alpha),
+        "rpe_channels": channels,
+        "rpe_standardize": bool(variant_uses_standardization(variant)),
     }
     if path.is_file():
         try:
@@ -449,6 +470,16 @@ def _ensure_run_config(
                 continue
             if abs(float(old[key]) - float(wanted[key])) > 1e-9:
                 mismatches.append(f"{key}: existing={old[key]!r} vs this run={wanted[key]!r}")
+        for key in ("rpe_variant", "rpe_channels"):
+            if key not in old:
+                continue
+            if str(old[key]).lower() != str(wanted[key]).lower() and old[key] != wanted[key]:
+                mismatches.append(f"{key}: existing={old[key]!r} vs this run={wanted[key]!r}")
+        if "rpe_alpha" in old and variant == "a3":
+            if abs(float(old["rpe_alpha"]) - float(wanted["rpe_alpha"])) > 1e-9:
+                mismatches.append(
+                    f"rpe_alpha: existing={old['rpe_alpha']!r} vs this run={wanted['rpe_alpha']!r}"
+                )
         if mismatches and not force:
             raise RuntimeError(
                 "run_config mismatch in "
@@ -482,7 +513,12 @@ def train_one_seed(
     run_periodic_diags: bool | None = None,
 ) -> tuple[PiGnnGritV10, dict[str, dict[str, float]]]:
     set_seed(seed)
-    cfg = PiGnnGritConfig()
+    rpe_dim = int(getattr(train_cache, "spectral_rpe_dim", 0) or 0)
+    if rpe_dim <= 0:
+        # Infer from first topology if cache does not expose a helper.
+        static0 = train_cache.static_at(int(train_cache.split.network_index[0].item()))
+        rpe_dim = int(static0.spectral_rpe.shape[-1])
+    cfg = PiGnnGritConfig(rpe_dim=rpe_dim)
     model = PiGnnGritV10(cfg).to(device)
     if run_periodic_diags is None:
         run_periodic_diags = wants_periodic_diagnostics(default=True)
@@ -516,7 +552,7 @@ def train_one_seed(
         f"[piggn] every {CHECKPOINT_EVERY} epochs: val PBL + test PBL + "
         f"figure4_task1.1_piggn*.png"
         + (
-            f" + Edge/RPE zero-ablation (all {RPE_DIM} channels, one-by-one)"
+            f" + Edge/RPE zero-ablation (all {rpe_dim} channels, one-by-one)"
             if rpe_ablate_on
             else " (RPE ablation OFF)"
         )
@@ -860,6 +896,9 @@ def load_test_caches(
     data_root: Path,
     device: torch.device,
     rpe_norm: RpeNormStats | None,
+    *,
+    rpe_variant: str | None = None,
+    rpe_alpha: float | None = None,
 ) -> dict[str, GraphTopologyCache]:
     """Load full N / N-1 / N-2 (/ C2I) test once; reuse across seeds."""
     caches: dict[str, GraphTopologyCache] = {}
@@ -872,8 +911,50 @@ def load_test_caches(
         except FileNotFoundError as exc:
             print(f"[piggn] skip test {label}: {exc}", flush=True)
             continue
-        caches[label] = GraphTopologyCache(split, device, rpe_norm=rpe_norm)
+        caches[label] = GraphTopologyCache(
+            split,
+            device,
+            rpe_norm=rpe_norm,
+            rpe_variant=rpe_variant,
+            rpe_alpha=rpe_alpha,
+        )
     return caches
+
+
+def _log_rpe_build_diagnostics(
+    train_cache: GraphTopologyCache,
+    rpe_norm: RpeNormStats | None,
+    *,
+    out_dir: Path,
+) -> None:
+    """Write spectral energy / channel stats for the first train topology."""
+    net = train_cache.split.networks[0]
+    y = net.ybus.cpu().numpy().astype(np.complex128)
+    variant = getattr(train_cache, "rpe_variant", DEFAULT_RPE_VARIANT)
+    alpha = float(getattr(train_cache, "rpe_alpha", DEFAULT_RPE_ALPHA))
+    raw = compute_spectral_rpe(y, variant=variant, alpha=alpha)
+    applied = rpe_norm.apply(raw) if rpe_norm is not None else raw
+    names = active_rpe_feature_names()
+    payload = {
+        "rpe_variant": variant,
+        "rpe_alpha": alpha,
+        "rpe_channels": int(raw.shape[-1]),
+        "spectral_energy": spectral_energy_diagnostics(y),
+        "channel_stats_pre_norm": channel_stats_report(raw, names),
+        "channel_stats_post_norm": channel_stats_report(applied, names),
+        "standardized": rpe_norm is not None,
+    }
+    path = out_dir / "rpe_variant_diagnostics.json"
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    e = payload["spectral_energy"]
+    print(
+        f"[piggn] RPE diagnostics ({variant}, C={raw.shape[-1]}): "
+        f"n_modes={e.get('n_modes')} n_dom={e.get('n_dom')} "
+        f"eff_rank_inv={e.get('effective_rank_inv'):.4g} "
+        f"dom_energy(1/σ)={e.get('energy_frac_dom_inv'):.4g} "
+        f"recon_Z={e.get('recon_err_Z'):.3g} → {path}",
+        flush=True,
+    )
 
 
 def evaluate_on_test_caches(
@@ -1028,7 +1109,23 @@ def main() -> None:
         help="Forward size for dense GRIT (default 64; accumulate to --batch-size)",
     )
     p.add_argument("--seeds", type=str, default="", help="Comma-separated seeds (default 0,1,2)")
-    p.add_argument("--rpe-norm", action="store_true", help="Normalize RPE from train topologies only")
+    p.add_argument(
+        "--rpe-variant",
+        type=str,
+        default=None,
+        help="Spectral RPE variant: a0|a1|a2|a3 (default a2; env PIGGN_RPE_VARIANT)",
+    )
+    p.add_argument(
+        "--rpe-alpha",
+        type=float,
+        default=None,
+        help="Fractional exponent for A3 (default 0.5; also try 0.25; env PIGGN_RPE_ALPHA)",
+    )
+    p.add_argument(
+        "--rpe-norm",
+        action="store_true",
+        help="Deprecated alias: with a0, upgrades to a1 (train-fitted channel standardization)",
+    )
     p.add_argument(
         "--no-resume",
         action="store_true",
@@ -1079,6 +1176,27 @@ def main() -> None:
         os.environ["PIGGN_BATCH_SIZE"] = str(args.batch_size)
     if args.micro_batch is not None:
         os.environ["PIGGN_MICRO_BATCH"] = str(args.micro_batch)
+    if args.rpe_variant is not None:
+        os.environ["PIGGN_RPE_VARIANT"] = str(args.rpe_variant)
+    if args.rpe_alpha is not None:
+        os.environ["PIGGN_RPE_ALPHA"] = str(args.rpe_alpha)
+
+    # Resolve RPE variant: CLI > env > default A2. Legacy --rpe-norm with a0 → a1.
+    rpe_variant_raw = (
+        args.rpe_variant
+        or os.environ.get("PIGGN_RPE_VARIANT")
+        or DEFAULT_RPE_VARIANT
+    )
+    rpe_variant = normalize_rpe_variant(rpe_variant_raw)
+    if args.rpe_norm and rpe_variant == "a0":
+        print("[piggn] --rpe-norm with a0 → upgrading to a1 (standardized 6-ch)", flush=True)
+        rpe_variant = "a1"
+    rpe_alpha = float(
+        args.rpe_alpha
+        if args.rpe_alpha is not None
+        else os.environ.get("PIGGN_RPE_ALPHA", DEFAULT_RPE_ALPHA)
+    )
+    rpe_variant, rpe_alpha, rpe_channels = configure_rpe(rpe_variant, rpe_alpha)
 
     fraction = parse_data_fraction()
     epochs = args.epochs if args.epochs is not None else parse_epochs()
@@ -1115,7 +1233,8 @@ def main() -> None:
     print(
         f"device={device}  epochs={epochs}  seeds={seeds}  "
         f"batch_size={batch_size}  micro_batch={micro_batch}  "
-        f"lambda_physics={args.lambda_physics}",
+        f"lambda_physics={args.lambda_physics}  "
+        f"rpe_variant={rpe_variant} rpe_channels={rpe_channels} rpe_alpha={rpe_alpha:g}",
         flush=True,
     )
     print(f"[piggn] out → {out_dir.resolve()}  resume={'on' if allow_resume else 'off'}", flush=True)
@@ -1140,6 +1259,9 @@ def main() -> None:
         lambda_physics=args.lambda_physics,
         seeds=seeds,
         force=force_resume,
+        rpe_variant=rpe_variant,
+        rpe_alpha=rpe_alpha,
+        rpe_channels=rpe_channels,
     )
 
     print("[piggn] resolving PFDelta data root (imports train_tpgt_task11)…", flush=True)
@@ -1167,12 +1289,34 @@ def main() -> None:
         flush=True,
     )
 
-    rpe_norm = fit_rpe_norm_from_split(train_split) if args.rpe_norm else None
+    # A1/A2/A3: always fit μ,s on train topologies; A0: raw (no std).
+    rpe_norm = fit_rpe_norm_from_split(
+        train_split, rpe_variant=rpe_variant, rpe_alpha=rpe_alpha
+    )
     if rpe_norm is not None:
-        print("RPE normalization: fit on train topologies only; frozen for val/test.", flush=True)
+        print(
+            f"RPE normalization ({rpe_variant}): fit on train topologies only; "
+            "frozen for val/test.",
+            flush=True,
+        )
+    else:
+        print(f"RPE normalization: off (variant={rpe_variant})", flush=True)
 
-    train_cache = GraphTopologyCache(train_split, device, rpe_norm=rpe_norm)
-    val_cache = GraphTopologyCache(val_split, device, rpe_norm=rpe_norm)
+    train_cache = GraphTopologyCache(
+        train_split,
+        device,
+        rpe_norm=rpe_norm,
+        rpe_variant=rpe_variant,
+        rpe_alpha=rpe_alpha,
+    )
+    val_cache = GraphTopologyCache(
+        val_split,
+        device,
+        rpe_norm=rpe_norm,
+        rpe_variant=rpe_variant,
+        rpe_alpha=rpe_alpha,
+    )
+    _log_rpe_build_diagnostics(train_cache, rpe_norm, out_dir=out_dir)
 
     # Spec §12: supervised scales from train unknown-slot std (not hardcoded guesses).
     assert train_cache._target is not None
@@ -1203,7 +1347,13 @@ def main() -> None:
         "\n=== loading test splits once (full N/N-1/N-2/C2I; reused every checkpoint) ===",
         flush=True,
     )
-    test_caches = load_test_caches(data_root, device, rpe_norm)
+    test_caches = load_test_caches(
+        data_root,
+        device,
+        rpe_norm,
+        rpe_variant=rpe_variant,
+        rpe_alpha=rpe_alpha,
+    )
     print(
         f"[piggn] test categories ready: {list(test_caches)}  "
         f"figures → {(out_dir / 'results').resolve()}",
@@ -1248,6 +1398,9 @@ def main() -> None:
         "n_valid": int(val_split.count),
         "train_valid_disjoint": True,
         "rpe_norm": bool(rpe_norm),
+        "rpe_variant": rpe_variant,
+        "rpe_alpha": float(rpe_alpha),
+        "rpe_channels": int(rpe_channels),
         "out": str(out_dir.resolve()),
         "test": all_test_reports,
         "figures": str((out_dir / "results").resolve()),

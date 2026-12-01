@@ -23,7 +23,14 @@ from piggn_grit_v10.graph import (
     SHUNT_EPS,
 )
 from piggn_grit_v10.metrics import pbl_stats
-from piggn_grit_v10.rpe import RpeNormStats, compute_spectral_rpe, fit_rpe_norm_stats
+from piggn_grit_v10.rpe import (
+    RpeNormStats,
+    active_rpe_alpha,
+    active_rpe_variant,
+    compute_spectral_rpe,
+    fit_rpe_norm_stats,
+    variant_uses_standardization,
+)
 
 if TYPE_CHECKING:
     from train_tpgt_task11 import Network, Split
@@ -190,15 +197,28 @@ def load_test_category(data_root: Path, split: str, topology: str, condition: st
     )
 
 
-def fit_rpe_norm_from_split(split, max_networks: int = 32) -> RpeNormStats | None:
-    """Channel-wise RPE stats from distinct topologies in the train union."""
+def fit_rpe_norm_from_split(
+    split,
+    max_networks: int = 32,
+    *,
+    rpe_variant: str | None = None,
+    rpe_alpha: float | None = None,
+) -> RpeNormStats | None:
+    """Channel-wise RPE stats from distinct topologies in the train union.
+
+    Fits μ,s on **training topologies only**; reuse for valid/test.
+    """
+    variant = rpe_variant if rpe_variant is not None else active_rpe_variant()
+    alpha = rpe_alpha if rpe_alpha is not None else active_rpe_alpha()
+    if not variant_uses_standardization(variant):
+        return None
     rpes: list[np.ndarray] = []
     seen = 0
     for net in split.networks:
         if seen >= max_networks:
             break
         y = net.ybus.cpu().numpy().astype(np.complex128)
-        rpes.append(compute_spectral_rpe(y))
+        rpes.append(compute_spectral_rpe(y, variant=variant, alpha=alpha))
         seen += 1
     if not rpes:
         return None
@@ -226,18 +246,23 @@ class GraphTopologyCache:
         device: torch.device,
         *,
         rpe_norm: RpeNormStats | None = None,
+        rpe_variant: str | None = None,
+        rpe_alpha: float | None = None,
         dtype: torch.dtype = torch.float32,
     ) -> None:
         self.split = split
         self.device = device
         self.rpe_norm = rpe_norm
+        self.rpe_variant = rpe_variant if rpe_variant is not None else active_rpe_variant()
+        self.rpe_alpha = float(rpe_alpha if rpe_alpha is not None else active_rpe_alpha())
         self.dtype = dtype
         self._static: dict[int, _StaticTopology] = {}
         self._x0: torch.Tensor | None = None
         self._target: torch.Tensor | None = None
         print(
             f"[piggn] preparing scenario tensors for {split.count} cases "
-            f"({len(split.networks)} topologies)…",
+            f"({len(split.networks)} topologies) "
+            f"[rpe_variant={self.rpe_variant} alpha={self.rpe_alpha:g}]…",
             flush=True,
         )
         t0 = time.perf_counter()
@@ -299,7 +324,9 @@ class GraphTopologyCache:
         n = int(types_np.shape[0])
         ybus_np = network.ybus.cpu().numpy().astype(np.complex128)
         # RPE always from this topology's Y (N-1/N-2 ≠ base N).
-        rpe_raw = compute_spectral_rpe(ybus_np)
+        rpe_raw = compute_spectral_rpe(
+            ybus_np, variant=self.rpe_variant, alpha=self.rpe_alpha
+        )
         if not np.isfinite(rpe_raw).all():
             raise RuntimeError("non-finite spectral RPE for a topology")
         rpe = self.rpe_norm.apply(rpe_raw) if self.rpe_norm is not None else rpe_raw
