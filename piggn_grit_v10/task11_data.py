@@ -41,6 +41,12 @@ DEFAULT_EPOCHS = 100
 DEFAULT_SEEDS = (0, 1, 2)
 DEFAULT_LR = 3e-4
 SPLIT_CACHE_VERSION = "piggn-split-1"
+# Scenario x0/target are RPE-agnostic — shared across A0–A5 (FRESH_START does not wipe these).
+STATES_CACHE_VERSION = "piggn-states-1"
+# Per-topology graph structure (edges/Y/island) is RPE-agnostic.
+TOPO_STRUCT_CACHE_VERSION = "piggn-topo-struct-1"
+# Spectral RPE tensors are keyed by variant (+ alpha when relevant).
+RPE_TENSOR_CACHE_VERSION = "piggn-rpe-tensor-1"
 TEST_CATEGORIES = (
     ("N", "test", "n", "feasible"),
     ("N-1", "test", "n-1", "feasible"),
@@ -128,6 +134,46 @@ def _cache_key(raw: Path, name: str, cap: int) -> str:
     return hashlib.sha1(stamp.encode("utf-8")).hexdigest()[:20]
 
 
+def _torch_load(path: Path):
+    try:
+        return torch.load(path, map_location="cpu", weights_only=False)
+    except TypeError:
+        return torch.load(path, map_location="cpu")
+
+
+def _ybus_fingerprint(ybus: np.ndarray | torch.Tensor) -> str:
+    if torch.is_tensor(ybus):
+        arr = ybus.detach().cpu().numpy()
+    else:
+        arr = np.asarray(ybus)
+    # Complex128 bytes → stable short id (topology identity across RPE variants).
+    raw = np.ascontiguousarray(arr.astype(np.complex128)).tobytes()
+    return hashlib.sha1(raw).hexdigest()[:16]
+
+
+def _split_states_cache_path(split, tag: str) -> Path:
+    n = int(split.count)
+    n_topo = len(split.networks)
+    stamp = (
+        f"{STATES_CACHE_VERSION}|{tag}|n={n}|topo={n_topo}|"
+        f"net0={_ybus_fingerprint(split.networks[0].ybus)}"
+    )
+    key = hashlib.sha1(stamp.encode("utf-8")).hexdigest()[:20]
+    return split_cache_dir() / f"states_{tag}_{n}_{key}.pt"
+
+
+def _topo_struct_cache_path(ybus_fp: str, n_bus: int) -> Path:
+    stamp = f"{TOPO_STRUCT_CACHE_VERSION}|{ybus_fp}|n={n_bus}"
+    key = hashlib.sha1(stamp.encode("utf-8")).hexdigest()[:16]
+    return split_cache_dir() / f"topo_{ybus_fp}_{key}.pt"
+
+
+def _rpe_tensor_cache_path(ybus_fp: str, variant: str, alpha: float) -> Path:
+    stamp = f"{RPE_TENSOR_CACHE_VERSION}|{ybus_fp}|{variant}|a={alpha:g}"
+    key = hashlib.sha1(stamp.encode("utf-8")).hexdigest()[:16]
+    return split_cache_dir() / f"rpe_{variant}_{ybus_fp}_{key}.pt"
+
+
 def load_folder_split(
     data_root: Path,
     split: str,
@@ -142,15 +188,19 @@ def load_folder_split(
     if not (raw / "bus_data.parquet").is_file():
         raise FileNotFoundError(f"Missing PFΔ parquet at {raw}")
     cap = scenario_cap(raw, fraction)
-    cache_path = split_cache_dir() / f"{name}_{cap}_{_cache_key(raw, name, cap)}.pt"
+    key = _cache_key(raw, name, cap)
+    cache_path = split_cache_dir() / f"{name}_{cap}_{key}.pt"
+    tag = f"{name}_{cap}_{key}"
     if cache_path.is_file():
-        print(f"[piggn] loading cached split {name} ({cap} scenarios) from {cache_path}", flush=True)
+        print(
+            f"[piggn] loading cached split {name} ({cap} scenarios) from {cache_path} "
+            f"(RPE-agnostic; reused across a0–a5)",
+            flush=True,
+        )
         t0 = time.perf_counter()
-        try:
-            split_obj = torch.load(cache_path, map_location="cpu", weights_only=False)
-        except TypeError:
-            split_obj = torch.load(cache_path, map_location="cpu")
+        split_obj = _torch_load(cache_path)
         print(f"[piggn] cached {name} ready in {time.perf_counter() - t0:.1f}s", flush=True)
+        setattr(split_obj, "_piggn_cache_tag", tag)
         return split_obj
     print(
         f"[piggn] building split {name} from parquet ({cap} scenarios) — first time can take several minutes…",
@@ -159,6 +209,7 @@ def load_folder_split(
     t0 = time.perf_counter()
     split_obj = tpgt.read_split(raw, name, prefix_end=cap)
     torch.save(split_obj, cache_path)
+    setattr(split_obj, "_piggn_cache_tag", tag)
     print(
         f"[piggn] built+cached {name}: {split_obj.count} scenarios, "
         f"{len(split_obj.networks)} topologies in {time.perf_counter() - t0:.1f}s → {cache_path}",
@@ -259,10 +310,12 @@ class GraphTopologyCache:
         self._static: dict[int, _StaticTopology] = {}
         self._x0: torch.Tensor | None = None
         self._target: torch.Tensor | None = None
+        self._cache_tag = str(getattr(split, "_piggn_cache_tag", None) or f"anon_{split.count}")
         print(
             f"[piggn] preparing scenario tensors for {split.count} cases "
             f"({len(split.networks)} topologies) "
-            f"[rpe_variant={self.rpe_variant} alpha={self.rpe_alpha:g}]…",
+            f"[rpe_variant={self.rpe_variant} alpha={self.rpe_alpha:g}] "
+            f"(split/state caches shared across RPE variants; only RPE tensors are variant-specific)…",
             flush=True,
         )
         t0 = time.perf_counter()
@@ -282,33 +335,52 @@ class GraphTopologyCache:
                         flush=True,
                     )
                 self._static[nid] = self._build_static(net)
-        types0 = self._static[int(split.network_index[0].item())].types.cpu().numpy()
-        n_bus = len(types0)
-        x0 = np.zeros((n_sc, n_bus, 4), dtype=np.float32)
-        tgt = np.zeros((n_sc, n_bus, 4), dtype=np.float32)
-        for i in range(n_sc):
-            nid = int(split.network_index[i].item())
-            types = self._static[nid].types.cpu().numpy()
-            pd = split.demand_p[i].numpy()
-            qd = split.demand_q[i].numpy()
-            pg = split.supply_p[i].numpy()
-            qg_all = split.supply_q[i].numpy()
-            qg_spec = np.where(types == TYPE_PQ, qg_all, 0.0)
-            vm = split.voltage[i].numpy()
-            va = split.angle[i].numpy()
-            x0[i] = initialize_physical_state(types, pd, qd, pg, vm, va, qg_spec=qg_spec).astype(
-                np.float32
+
+        states_path = _split_states_cache_path(split, self._cache_tag)
+        if states_path.is_file():
+            print(
+                f"[piggn]   loading cached x0/target (RPE-agnostic) from {states_path.name}",
+                flush=True,
             )
-            tgt[i, :, 0] = split.power_p[i].numpy()
-            tgt[i, :, 1] = split.power_q[i].numpy()
-            tgt[i, :, 2] = vm
-            tgt[i, :, 3] = va
-            if i == 0 or (i + 1) % 1000 == 0 or i + 1 == n_sc:
-                print(f"[piggn]   init states {i + 1}/{n_sc}", flush=True)
+            blob = _torch_load(states_path)
+            x0_t = blob["x0"]
+            tgt_t = blob["target"]
+        else:
+            types0 = self._static[int(split.network_index[0].item())].types.cpu().numpy()
+            n_bus = len(types0)
+            x0 = np.zeros((n_sc, n_bus, 4), dtype=np.float32)
+            tgt = np.zeros((n_sc, n_bus, 4), dtype=np.float32)
+            for i in range(n_sc):
+                nid = int(split.network_index[i].item())
+                types = self._static[nid].types.cpu().numpy()
+                pd = split.demand_p[i].numpy()
+                qd = split.demand_q[i].numpy()
+                pg = split.supply_p[i].numpy()
+                qg_all = split.supply_q[i].numpy()
+                qg_spec = np.where(types == TYPE_PQ, qg_all, 0.0)
+                vm = split.voltage[i].numpy()
+                va = split.angle[i].numpy()
+                x0[i] = initialize_physical_state(
+                    types, pd, qd, pg, vm, va, qg_spec=qg_spec
+                ).astype(np.float32)
+                tgt[i, :, 0] = split.power_p[i].numpy()
+                tgt[i, :, 1] = split.power_q[i].numpy()
+                tgt[i, :, 2] = vm
+                tgt[i, :, 3] = va
+                if i == 0 or (i + 1) % 1000 == 0 or i + 1 == n_sc:
+                    print(f"[piggn]   init states {i + 1}/{n_sc}", flush=True)
+            x0_t = torch.tensor(x0, dtype=torch.float32)
+            tgt_t = torch.tensor(tgt, dtype=torch.float32)
+            torch.save({"x0": x0_t, "target": tgt_t, "tag": self._cache_tag}, states_path)
+            print(
+                f"[piggn]   cached x0/target (shared by all RPE variants) → {states_path.name}",
+                flush=True,
+            )
+
         # Keep scenario tensors on CPU (pin if CUDA) so full-dataset train+val+test
         # does not reserve multi‑GB of GPU just for x0/target staging.
-        self._x0 = torch.tensor(x0, dtype=self.dtype)
-        self._target = torch.tensor(tgt, dtype=self.dtype)
+        self._x0 = x0_t.to(dtype=self.dtype)
+        self._target = tgt_t.to(dtype=self.dtype)
         if self.device.type == "cuda":
             self._x0 = self._x0.pin_memory()
             self._target = self._target.pin_memory()
@@ -323,36 +395,74 @@ class GraphTopologyCache:
         types_np = network.types.cpu().numpy().astype(np.int64)
         n = int(types_np.shape[0])
         ybus_np = network.ybus.cpu().numpy().astype(np.complex128)
-        # RPE always from this topology's Y (N-1/N-2 ≠ base N).
-        rpe_raw = compute_spectral_rpe(
-            ybus_np, variant=self.rpe_variant, alpha=self.rpe_alpha
-        )
+        ybus_fp = _ybus_fingerprint(ybus_np)
+
+        # --- topology structure (RPE-agnostic; reused across a0–a5) ---
+        struct_path = _topo_struct_cache_path(ybus_fp, n)
+        if struct_path.is_file():
+            struct = _torch_load(struct_path)
+            ei = struct["edge_index"].numpy()
+            ea = struct["edge_attr"].numpy()
+            island = struct["island_mask"].numpy()
+            ground = int(struct["ground_index"])
+            types_np = struct["types"].numpy().astype(np.int64)
+        else:
+            island = build_island_mask(ybus_np)
+            ground = n
+            edges: list[tuple[int, int, float, float]] = []
+            if network.branches:
+                for i, j, r, x in network.branches:
+                    g, b = series_admittance(float(r), float(x))
+                    if g == 0.0 and b == 0.0:
+                        continue
+                    edges.append((int(i), int(j), g, b))
+                    edges.append((int(j), int(i), g, b))
+            g_sh, b_sh = shunt_from_ybus_row_sum(ybus_np)
+            for i in range(n):
+                if abs(g_sh[i]) > SHUNT_EPS or abs(b_sh[i]) > SHUNT_EPS:
+                    edges.append((i, ground, float(g_sh[i]), float(b_sh[i])))
+                    edges.append((ground, i, float(g_sh[i]), float(b_sh[i])))
+            if edges:
+                ei = np.array([[e[0] for e in edges], [e[1] for e in edges]], dtype=np.int64)
+                ea = np.array([[e[2], e[3]] for e in edges], dtype=np.float32)
+            else:
+                ei = np.zeros((2, 0), dtype=np.int64)
+                ea = np.zeros((0, 2), dtype=np.float32)
+            torch.save(
+                {
+                    "types": torch.tensor(types_np, dtype=torch.long),
+                    "edge_index": torch.tensor(ei, dtype=torch.long),
+                    "edge_attr": torch.tensor(ea, dtype=torch.float32),
+                    "island_mask": torch.tensor(island, dtype=torch.bool),
+                    "ground_index": ground,
+                    "ybus_fp": ybus_fp,
+                },
+                struct_path,
+            )
+
+        # --- spectral RPE (variant-specific; cached per a0/a4/a5/…) ---
+        rpe_path = _rpe_tensor_cache_path(ybus_fp, self.rpe_variant, self.rpe_alpha)
+        if rpe_path.is_file():
+            rpe_raw = _torch_load(rpe_path)["rpe"].numpy().astype(np.float64)
+        else:
+            rpe_raw = compute_spectral_rpe(
+                ybus_np, variant=self.rpe_variant, alpha=self.rpe_alpha
+            )
+            if not np.isfinite(rpe_raw).all():
+                raise RuntimeError("non-finite spectral RPE for a topology")
+            torch.save(
+                {
+                    "rpe": torch.tensor(rpe_raw, dtype=torch.float32),
+                    "variant": self.rpe_variant,
+                    "alpha": self.rpe_alpha,
+                    "ybus_fp": ybus_fp,
+                },
+                rpe_path,
+            )
         if not np.isfinite(rpe_raw).all():
             raise RuntimeError("non-finite spectral RPE for a topology")
         rpe = self.rpe_norm.apply(rpe_raw) if self.rpe_norm is not None else rpe_raw
-        island = build_island_mask(ybus_np)
-        ground = n
-        edges: list[tuple[int, int, float, float]] = []
-        # In-service series only (outages already dropped from Network.branches).
-        if network.branches:
-            for i, j, r, x in network.branches:
-                g, b = series_admittance(float(r), float(x))
-                if g == 0.0 and b == 0.0:
-                    continue
-                edges.append((int(i), int(j), g, b))
-                edges.append((int(j), int(i), g, b))
-        # Shunt = Y row sum → device BS + charging of *in-service* branches only.
-        g_sh, b_sh = shunt_from_ybus_row_sum(ybus_np)
-        for i in range(n):
-            if abs(g_sh[i]) > SHUNT_EPS or abs(b_sh[i]) > SHUNT_EPS:
-                edges.append((i, ground, float(g_sh[i]), float(b_sh[i])))
-                edges.append((ground, i, float(g_sh[i]), float(b_sh[i])))
-        if edges:
-            ei = np.array([[e[0] for e in edges], [e[1] for e in edges]], dtype=np.int64)
-            ea = np.array([[e[2], e[3]] for e in edges], dtype=np.float32)
-        else:
-            ei = np.zeros((2, 0), dtype=np.int64)
-            ea = np.zeros((0, 2), dtype=np.float32)
+
         return _StaticTopology(
             num_buses=n,
             types=torch.tensor(types_np, dtype=torch.long, device=self.device),

@@ -1359,6 +1359,14 @@ def main() -> None:
         flush=True,
     )
     print(f"[piggn] out → {out_dir.resolve()}  resume={'on' if allow_resume else 'off'}", flush=True)
+    if not allow_resume:
+        print(
+            "[piggn] FRESH_START/no-resume: weight checkpoints ignored; "
+            "PFDelta parquet + /content/piggn_case57_split_cache "
+            "(splits, shared x0/target, topo structure) are still reused; "
+            "only spectral RPE tensors are variant-specific.",
+            flush=True,
+        )
     if allow_resume and is_isolated_rpe_variant(rpe_variant):
         print(
             f"[piggn] resume searches only {out_prefix}_f* "
