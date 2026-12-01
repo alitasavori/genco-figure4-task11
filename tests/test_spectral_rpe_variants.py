@@ -21,6 +21,7 @@ from piggn_grit_v10.rpe import (  # noqa: E402
     fractional_spectral_matrices,
     normalize_rpe_variant,
     rpe_channels_for_variant,
+    sigma_mhalf_matrices,
     spectral_energy_diagnostics,
     spectral_split_matrices,
     sqrt_gram_matrices,
@@ -28,6 +29,7 @@ from piggn_grit_v10.rpe import (  # noqa: E402
 )
 from piggn_grit_v10.train_pfdelta_task11 import (  # noqa: E402
     A4_OUT_PREFIX,
+    A5_OUT_PREFIX,
     V10_OUT_PREFIX,
     candidate_resume_dirs,
     default_out_dir,
@@ -131,6 +133,34 @@ def test_a4_sqrt_gram_reconstruction_and_energy():
     assert not variant_uses_standardization("a4")
 
 
+def test_a5_sigma_mhalf_equal_family_and_energy():
+    y = _toy_ybus(7, seed=7)
+    parts = sigma_mhalf_matrices(y, rcond=1e-12)
+    z, rii, rvv = parts["Z"], parts["RII"], parts["RVV"]
+    s = parts["s"]
+    half = np.power(1.0 / s, 0.5)
+    # Spectra of |(Σ†)^{1/2}| match across VI/II/VV Frobenius energy.
+    e_z = float(np.linalg.norm(z, "fro") ** 2)
+    e_ii = float(np.linalg.norm(rii, "fro") ** 2)
+    e_vv = float(np.linalg.norm(rvv, "fro") ** 2)
+    e_spec = float(np.sum(half**2))
+    assert abs(e_z - e_ii) / max(e_z, 1e-30) < 1e-6
+    assert abs(e_z - e_vv) / max(e_z, 1e-30) < 1e-6
+    assert abs(e_z - e_spec) / max(e_spec, 1e-30) < 1e-6
+    # Distinct from A4 (Σ^{-1}) and from A3 α=0.5 (II/VV use (Σ†)^1).
+    a4 = compute_spectral_rpe(y, variant="a4")
+    a5 = compute_spectral_rpe(y, variant="a5")
+    a3 = compute_spectral_rpe(y, variant="a3", alpha=0.5)
+    assert a5.shape == (7, 7, 6)
+    assert not np.allclose(a5, a4, atol=1e-4)
+    assert not np.allclose(a5, a3, atol=1e-4)
+    assert normalize_rpe_variant("sigma_mhalf") == "a5"
+    assert normalize_rpe_variant("v1.2-sigma-sqrt") == "a5"
+    assert not variant_uses_standardization("a5")
+    # A5 VI matches A3 α=0.5 VI block (first two channels = Re/Im of V (Σ†)^{1/2} U^H).
+    assert np.allclose(a5[..., :2], a3[..., :2], atol=1e-5, rtol=1e-5)
+
+
 def test_standardization_fit_apply():
     y = _toy_ybus(4, seed=4)
     raw_list = [compute_spectral_rpe(y, variant="a2") for _ in range(3)]
@@ -153,10 +183,13 @@ def test_default_variant_is_a4_sqrt_gram():
     assert c == 6
     assert abs(a - 0.5) < 1e-12
     assert experiment_out_prefix("a4") == A4_OUT_PREFIX
+    assert experiment_out_prefix("a5") == A5_OUT_PREFIX
     assert experiment_out_prefix("a2") == V10_OUT_PREFIX
     assert "rpe_sqrtgram" in str(default_out_dir(1.0, variant="a4"))
+    assert "sigma_mhalf" in str(default_out_dir(1.0, variant="a5"))
     assert "pfdelta" in str(default_out_dir(1.0, variant="a2"))
     assert default_out_dir(0.1) != default_out_dir(0.1, variant="a2")
+    assert default_out_dir(0.1, variant="a4") != default_out_dir(0.1, variant="a5")
 
 
 def test_a4_resume_dirs_exclude_legacy_pfdelta(tmp_path, monkeypatch):
@@ -165,19 +198,33 @@ def test_a4_resume_dirs_exclude_legacy_pfdelta(tmp_path, monkeypatch):
     legacy = results / "piggn_grit_v10_case57_pfdelta"
     a2 = results / "piggn_grit_v10_case57_pfdelta_f1"
     a4 = results / f"{A4_OUT_PREFIX}_f1"
-    for d in (legacy, a2, a4):
+    a5 = results / f"{A5_OUT_PREFIX}_f1"
+    for d in (legacy, a2, a4, a5):
         d.mkdir(parents=True)
         (d / "seed_0").mkdir()
         (d / "seed_0" / "last.pt").write_bytes(b"x")
-    dirs = candidate_resume_dirs(a4, 1.0, variant="a4")
-    names = {p.name for p in dirs}
-    assert A4_OUT_PREFIX + "_f1" in names or any(A4_OUT_PREFIX in p.name for p in dirs)
-    assert not any("pfdelta" in p.name for p in dirs)
+    dirs_a4 = candidate_resume_dirs(a4, 1.0, variant="a4")
+    assert any(A4_OUT_PREFIX in p.name for p in dirs_a4)
+    assert not any("pfdelta" in p.name for p in dirs_a4)
+    assert not any(A5_OUT_PREFIX in p.name for p in dirs_a4)
+    dirs_a5 = candidate_resume_dirs(a5, 1.0, variant="a5")
+    assert any(A5_OUT_PREFIX in p.name for p in dirs_a5)
+    assert not any("pfdelta" in p.name for p in dirs_a5)
+    assert not any(A4_OUT_PREFIX in p.name for p in dirs_a5)
 
 
 @pytest.mark.parametrize(
     "variant,channels",
-    [("a0", 6), ("a1", 6), ("a2", 12), ("a3", 6), ("a4", 6), ("sqrt_gram", 6)],
+    [
+        ("a0", 6),
+        ("a1", 6),
+        ("a2", 12),
+        ("a3", 6),
+        ("a4", 6),
+        ("sqrt_gram", 6),
+        ("a5", 6),
+        ("sigma_mhalf", 6),
+    ],
 )
 def test_variant_channel_counts(variant, channels):
     y = _toy_ybus(4, seed=5)

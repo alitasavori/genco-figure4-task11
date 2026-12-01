@@ -1,21 +1,24 @@
-"""Spectral RPE from full Ybus (A0–A4 variants).
+"""Spectral RPE from full Ybus (A0–A5 variants).
 
 Variants (``rpe_variant``):
   A0 — original raw 6-ch Moore–Penrose RPE (Re/Im of Z, Z^H Z, Z Z^H)
   A1 — same 6-ch + channel-wise standardization (train μ,s)
   A2 — spectrally separated (dom+rem) 12-ch + standardization
   A3 — fractional spectral weighting α on 6-ch + standardization
-  A4 — sqrt-gram 6-ch (default): Z, (Z^H Z)^{1/2}, (Z Z^H)^{1/2} via Σ†
-       aliases: ``sqrt_gram``, ``sqrtgram``. Raw (no std) like A0.
-       Experiment tag: ``v1.1-sqrtgram``.
+       (Z uses (Σ†)^α; II/VV use (Σ†)^{2α} — not equal-family)
+  A4 — sqrt-gram 6-ch (default): equal-family Σ^{-1}
+       R^VI=Z=V Σ† U^H; R^II=U Σ† U^H; R^VV=V Σ† V^H
+       aliases: ``sqrt_gram``, ``sqrtgram``. Tag: ``v1.1-sqrtgram``.
+  A5 — equal-family Σ^{-1/2}: all three use (Σ†)^{1/2}
+       R^VI=V (Σ†)^{1/2} U^H; R^II=U (Σ†)^{1/2} U^H; R^VV=V (Σ†)^{1/2} V^H
+       aliases: ``sigma_mhalf``, ``sigma_sqrt``. Tag: ``v1.2-sigma-sqrt``.
 
 SVD uses Y = U Σ V^H; Z = V Σ† U^H. Singular values for A2 are sorted
 **increasing** so σ_1 is the smallest retained mode (largest 1/σ in Z).
 Degenerate groups stay with the dominant band. No nonzero retained mode
 is discarded: Z_dom + Z_rem = Z (and same for Z^H Z / Z Z^H) up to tol.
 
-A4 replaces Gram matrices Z^H Z / ZZ^H with their Hermitian square roots
-U Σ† U^H and V Σ† V^H (same |Σ†| spectrum / Frobenius energy as Z).
+A4/A5 are raw (no channel std) like A0; each has a distinct out_dir stem.
 """
 
 from __future__ import annotations
@@ -35,7 +38,8 @@ RPE_FEATURE_NAMES: tuple[str, ...] = (
     "ZZH_Re",
     "ZZH_Im",
 )
-RPE_FEATURE_NAMES_A4: tuple[str, ...] = (
+# Shared 6-ch names for equal-family A4/A5 (VI / II / VV Re+Im).
+RPE_FEATURE_NAMES_EQUAL: tuple[str, ...] = (
     "Z_Re",
     "Z_Im",
     "RII_Re",
@@ -43,6 +47,8 @@ RPE_FEATURE_NAMES_A4: tuple[str, ...] = (
     "RVV_Re",
     "RVV_Im",
 )
+RPE_FEATURE_NAMES_A4 = RPE_FEATURE_NAMES_EQUAL
+RPE_FEATURE_NAMES_A5 = RPE_FEATURE_NAMES_EQUAL
 RPE_FEATURE_NAMES_12: tuple[str, ...] = (
     "Z_dom_Re",
     "Z_dom_Im",
@@ -57,21 +63,33 @@ RPE_FEATURE_NAMES_12: tuple[str, ...] = (
     "RVV_rem_Re",
     "RVV_rem_Im",
 )
-# Legacy constant: A0/A1/A3/A4 width. Prefer ``rpe_channels_for_variant``.
+# Legacy constant: A0/A1/A3/A4/A5 width. Prefer ``rpe_channels_for_variant``.
 RPE_DIM = len(RPE_FEATURE_NAMES)
 
 RPE_VARIANT_ALIASES: dict[str, str] = {
     "sqrt_gram": "a4",
     "sqrtgram": "a4",
     "a4_sqrtgram": "a4",
+    "sigma_mhalf": "a5",
+    "sigma_sqrt": "a5",
+    "sigma-sqrt": "a5",
+    "v1.2-sigma-sqrt": "a5",
+    "a5_sigma_mhalf": "a5",
 }
-RPE_VARIANTS = frozenset({"a0", "a1", "a2", "a3", "a4"})
+RPE_VARIANTS = frozenset({"a0", "a1", "a2", "a3", "a4", "a5"})
+# Fresh-start experiment families with distinct out_dir stems (no legacy resume).
+ISOLATED_RPE_VARIANTS = frozenset({"a4", "a5"})
 DEFAULT_RPE_VARIANT = "a4"
 DEFAULT_RPE_ALPHA = 0.5
 DEFAULT_SVD_RCOND = 1e-12
 DEFAULT_DOM_TOL = 1e-8
-# Human-facing experiment brand for A4 (logs / run_config / notebook).
+# Human-facing experiment brands (logs / run_config / notebook).
 A4_EXPERIMENT_TAG = "v1.1-sqrtgram"
+A5_EXPERIMENT_TAG = "v1.2-sigma-sqrt"
+EXPERIMENT_TAGS: dict[str, str] = {
+    "a4": A4_EXPERIMENT_TAG,
+    "a5": A5_EXPERIMENT_TAG,
+}
 
 _ACTIVE_VARIANT = DEFAULT_RPE_VARIANT
 _ACTIVE_ALPHA = DEFAULT_RPE_ALPHA
@@ -94,14 +112,23 @@ def rpe_feature_names_for_variant(variant: str | None = None) -> tuple[str, ...]
     v = normalize_rpe_variant(variant)
     if v == "a2":
         return RPE_FEATURE_NAMES_12
-    if v == "a4":
-        return RPE_FEATURE_NAMES_A4
+    if v in ("a4", "a5"):
+        return RPE_FEATURE_NAMES_EQUAL
     return RPE_FEATURE_NAMES
 
 
 def variant_uses_standardization(variant: str | None = None) -> bool:
-    # A4 is raw equal-energy complex matrices (user formula); A1/A2/A3 standardize.
+    # A4/A5 are raw equal-family matrices (user formula); A1/A2/A3 standardize.
     return normalize_rpe_variant(variant) in ("a1", "a2", "a3")
+
+
+def experiment_tag_for_variant(variant: str | None = None) -> str | None:
+    v = normalize_rpe_variant(variant)
+    return EXPERIMENT_TAGS.get(v)
+
+
+def is_isolated_rpe_variant(variant: str | None = None) -> bool:
+    return normalize_rpe_variant(variant) in ISOLATED_RPE_VARIANTS
 
 
 def configure_rpe(variant: str | None = None, alpha: float | None = None) -> tuple[str, float, int]:
@@ -290,28 +317,60 @@ def fractional_spectral_matrices(
     return {"Z": z, "RII": rii, "RVV": rvv, "s": s, "U": u, "V": v}
 
 
+def equal_family_matrices(
+    ybus: np.ndarray,
+    *,
+    power: float = 1.0,
+    rcond: float = DEFAULT_SVD_RCOND,
+) -> dict[str, np.ndarray]:
+    """Equal-family VI/II/VV with shared spectral weight ``(Σ†)^power``.
+
+    With Y = U Σ V^H (nonzero modes kept via ``rcond``):
+      R^VI = V (Σ†)^p U^H
+      R^II = U (Σ†)^p U^H
+      R^VV = V (Σ†)^p V^H
+    ``power=1`` → A4 (Σ^{-1}); ``power=0.5`` → A5 (Σ^{-1/2}).
+    """
+    u, s, v, _ = ybus_svd_factors(ybus, rcond=rcond)
+    n = int(np.asarray(ybus).shape[0])
+    if s.size == 0:
+        z = np.zeros((n, n), dtype=np.complex128)
+        return {"Z": z, "RII": z.copy(), "RVV": z.copy(), "s": s, "U": u, "V": v, "power": float(power)}
+    coeffs = np.power(1.0 / s, float(power))
+    z = (v * coeffs.reshape(1, -1)) @ u.conj().T
+    rii = (u * coeffs.reshape(1, -1)) @ u.conj().T
+    rvv = (v * coeffs.reshape(1, -1)) @ v.conj().T
+    return {"Z": z, "RII": rii, "RVV": rvv, "s": s, "U": u, "V": v, "power": float(power)}
+
+
 def sqrt_gram_matrices(
     ybus: np.ndarray,
     *,
     rcond: float = DEFAULT_SVD_RCOND,
 ) -> dict[str, np.ndarray]:
-    """A4 / sqrt-gram: Z, (Z^H Z)^{1/2}, (Z Z^H)^{1/2} via retained Σ†.
+    """A4 / sqrt-gram: Z, (Z^H Z)^{1/2}, (Z Z^H)^{1/2} via retained Σ† (= equal-family p=1).
 
     With Y = U Σ V^H (nonzero modes kept via ``rcond``):
       R^VI = Z = V Σ† U^H
       R^II = (Z^H Z)^{1/2} = U Σ† U^H
       R^VV = (Z Z^H)^{1/2} = V Σ† V^H
     """
-    u, s, v, _ = ybus_svd_factors(ybus, rcond=rcond)
-    n = int(np.asarray(ybus).shape[0])
-    if s.size == 0:
-        z = np.zeros((n, n), dtype=np.complex128)
-        return {"Z": z, "RII": z.copy(), "RVV": z.copy(), "s": s, "U": u, "V": v}
-    inv = 1.0 / s
-    z = (v * inv.reshape(1, -1)) @ u.conj().T
-    rii = (u * inv.reshape(1, -1)) @ u.conj().T
-    rvv = (v * inv.reshape(1, -1)) @ v.conj().T
-    return {"Z": z, "RII": rii, "RVV": rvv, "s": s, "U": u, "V": v}
+    return equal_family_matrices(ybus, power=1.0, rcond=rcond)
+
+
+def sigma_mhalf_matrices(
+    ybus: np.ndarray,
+    *,
+    rcond: float = DEFAULT_SVD_RCOND,
+) -> dict[str, np.ndarray]:
+    """A5 / σ^{-1/2}: equal-family with shared ``(Σ†)^{1/2}`` on VI/II/VV.
+
+    With Y = U Σ V^H (nonzero modes kept via ``rcond``):
+      R^VI = V (Σ†)^{1/2} U^H
+      R^II = U (Σ†)^{1/2} U^H
+      R^VV = V (Σ†)^{1/2} V^H
+    """
+    return equal_family_matrices(ybus, power=0.5, rcond=rcond)
 
 
 def compute_spectral_rpe(
@@ -341,6 +400,9 @@ def compute_spectral_rpe(
         )
     elif v == "a4":
         parts = sqrt_gram_matrices(ybus, rcond=rcond)
+        r = _stack_complex_channels(parts["Z"], parts["RII"], parts["RVV"])
+    elif v == "a5":
+        parts = sigma_mhalf_matrices(ybus, rcond=rcond)
         r = _stack_complex_channels(parts["Z"], parts["RII"], parts["RVV"])
     else:  # a3
         parts = fractional_spectral_matrices(ybus, alpha=a, rcond=rcond)

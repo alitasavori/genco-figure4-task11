@@ -3,7 +3,7 @@
 Same semantics as ``train_tpgt_task11.collect_rpe_channel_ablation`` /
 ``run_checkpoint_edge_feature_ablation``: on a fixed validation batch, score PBL
 with full RPE, then zero each spectral channel one-by-one and report ΔPBL.
-Ablates all active channels (6 for A0/A1/A3/A4, 12 for A2).
+Ablates all active channels (6 for A0/A1/A3/A4/A5, 12 for A2).
 """
 
 from __future__ import annotations

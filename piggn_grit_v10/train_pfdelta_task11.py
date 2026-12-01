@@ -27,6 +27,7 @@ from piggn_grit_v10.periodic_diagnostics import (
 )
 from piggn_grit_v10.rpe import (
     A4_EXPERIMENT_TAG,
+    A5_EXPERIMENT_TAG,
     DEFAULT_RPE_ALPHA,
     DEFAULT_RPE_VARIANT,
     RpeNormStats,
@@ -35,6 +36,8 @@ from piggn_grit_v10.rpe import (
     channel_stats_report,
     compute_spectral_rpe,
     configure_rpe,
+    experiment_tag_for_variant,
+    is_isolated_rpe_variant,
     normalize_rpe_variant,
     rpe_channels_for_variant,
     spectral_energy_diagnostics,
@@ -123,6 +126,8 @@ LEGACY_OUT_DIR = Path("results/piggn_grit_v10_case57_pfdelta")
 V10_OUT_PREFIX = "piggn_grit_v10_case57_pfdelta"
 # A4 / sqrt-gram: distinct stem so resume never picks A0–A3 / legacy last.pt.
 A4_OUT_PREFIX = "piggn_grit_v11_case57_rpe_sqrtgram"
+# A5 / σ^{-1/2}: separate stem from A4 and legacy.
+A5_OUT_PREFIX = "piggn_grit_v12_case57_rpe_sigma_mhalf"
 # Back-compat alias (A0–A3 family). Prefer ``experiment_out_prefix``.
 EXPERIMENT_OUT_PREFIX = V10_OUT_PREFIX
 
@@ -132,6 +137,8 @@ def experiment_out_prefix(variant: str | None = None) -> str:
     v = normalize_rpe_variant(variant)
     if v == "a4":
         return A4_OUT_PREFIX
+    if v == "a5":
+        return A5_OUT_PREFIX
     return V10_OUT_PREFIX
 
 
@@ -149,14 +156,15 @@ def candidate_resume_dirs(
     """Ordered unique run folders that may hold a compatible ``seed_*/last.pt``.
 
     Prefer the current fraction-tagged out, then (A0–A3 only) legacy untagged,
-    then other siblings of the **same experiment stem**. A4 never falls back to
-    ``…_pfdelta`` / legacy v10 folders.
+    then other siblings of the **same experiment stem**. Isolated A4/A5 never
+    fall back to ``…_pfdelta`` / each other.
     """
     v = normalize_rpe_variant(variant)
     prefix = experiment_out_prefix(v)
     tagged = default_out_dir(fraction, variant=v)
     ordered: list[Path] = [Path(out_dir), tagged]
-    if v != "a4":
+    isolated = is_isolated_rpe_variant(v)
+    if not isolated:
         ordered.append(LEGACY_OUT_DIR)
     parent = Path("results")
     if parent.is_dir():
@@ -165,7 +173,7 @@ def candidate_resume_dirs(
             if not child.is_dir():
                 continue
             name = child.name
-            if v != "a4" and name == LEGACY_OUT_DIR.name:
+            if not isolated and name == LEGACY_OUT_DIR.name:
                 continue
             if not name.startswith(f"{prefix}_"):
                 continue
@@ -250,7 +258,7 @@ def _save_checkpoint(
         "rpe_norm": _rpe_norm_state(rpe_norm),
         "rpe_variant": variant,
         "rpe_channels": channels,
-        "experiment_tag": A4_EXPERIMENT_TAG if variant == "a4" else None,
+        "experiment_tag": experiment_tag_for_variant(variant),
     }
     if val_pbl is not None:
         payload["val_pbl_mean"] = float(val_pbl)
@@ -540,7 +548,7 @@ def _ensure_run_config(
         "rpe_alpha": float(rpe_alpha),
         "rpe_channels": channels,
         "rpe_standardize": bool(variant_uses_standardization(variant)),
-        "experiment_tag": A4_EXPERIMENT_TAG if variant == "a4" else "v1.0",
+        "experiment_tag": experiment_tag_for_variant(variant) or "v1.0",
         "out_prefix": experiment_out_prefix(variant),
     }
     if path.is_file():
@@ -1187,8 +1195,9 @@ def main() -> None:
         type=Path,
         default=None,
         help=(
-            "Run folder (default results/piggn_grit_v11_case57_rpe_sqrtgram_f<fraction> "
-            "for A4; A0–A3 use …/piggn_grit_v10_case57_pfdelta_f<fraction>)"
+            "Run folder (default …/piggn_grit_v11_case57_rpe_sqrtgram_f* for A4, "
+            "…/piggn_grit_v12_case57_rpe_sigma_mhalf_f* for A5; "
+            "A0–A3 use …/piggn_grit_v10_case57_pfdelta_f*)"
         ),
     )
     p.add_argument("--data-fraction", type=float, default=None)
@@ -1205,7 +1214,8 @@ def main() -> None:
         type=str,
         default=None,
         help=(
-            "Spectral RPE variant: a0|a1|a2|a3|a4 (aliases: sqrt_gram). "
+            "Spectral RPE variant: a0|a1|a2|a3|a4|a5 "
+            "(aliases: sqrt_gram, sigma_mhalf). "
             f"Default {DEFAULT_RPE_VARIANT} ({A4_EXPERIMENT_TAG}); env PIGGN_RPE_VARIANT"
         ),
     )
@@ -1324,8 +1334,15 @@ def main() -> None:
     if rpe_variant == "a4":
         print(
             f"[piggn] experiment_tag={A4_EXPERIMENT_TAG}  rpe_variant=a4 (sqrt_gram)  "
-            "raw 6-ch Z / (ZᴴZ)^{1/2} / (ZZᴴ)^{1/2} — fresh out_dir stem "
-            f"{A4_OUT_PREFIX}_f* (no resume fallback to A0–A3 / legacy pfdelta).",
+            "raw 6-ch equal-family Σ^{{-1}}: Z / (ZᴴZ)^{{1/2}} / (ZZᴴ)^{{1/2}} — "
+            f"out {A4_OUT_PREFIX}_f* (no legacy / A5 resume fallback).",
+            flush=True,
+        )
+    elif rpe_variant == "a5":
+        print(
+            f"[piggn] experiment_tag={A5_EXPERIMENT_TAG}  rpe_variant=a5 (sigma_mhalf)  "
+            "raw 6-ch equal-family Σ^{{-1/2}} on VI/II/VV — "
+            f"out {A5_OUT_PREFIX}_f* (no legacy / A4 resume fallback).",
             flush=True,
         )
     micro_batch = (
@@ -1342,9 +1359,10 @@ def main() -> None:
         flush=True,
     )
     print(f"[piggn] out → {out_dir.resolve()}  resume={'on' if allow_resume else 'off'}", flush=True)
-    if allow_resume and rpe_variant == "a4":
+    if allow_resume and is_isolated_rpe_variant(rpe_variant):
         print(
-            f"[piggn] resume searches only {out_prefix}_f* (never legacy …_pfdelta).",
+            f"[piggn] resume searches only {out_prefix}_f* "
+            "(never legacy …_pfdelta or other RPE experiment stems).",
             flush=True,
         )
     elif allow_resume:
@@ -1398,7 +1416,7 @@ def main() -> None:
         flush=True,
     )
 
-    # A1/A2/A3: fit μ,s on train topologies; A0/A4: raw (no std).
+    # A1/A2/A3: fit μ,s on train topologies; A0/A4/A5: raw (no std).
     rpe_norm = fit_rpe_norm_from_split(
         train_split, rpe_variant=rpe_variant, rpe_alpha=rpe_alpha
     )
@@ -1510,7 +1528,7 @@ def main() -> None:
         "rpe_variant": rpe_variant,
         "rpe_alpha": float(rpe_alpha),
         "rpe_channels": int(rpe_channels),
-        "experiment_tag": A4_EXPERIMENT_TAG if rpe_variant == "a4" else "v1.0",
+        "experiment_tag": experiment_tag_for_variant(rpe_variant) or "v1.0",
         "out_prefix": out_prefix,
         "out": str(out_dir.resolve()),
         "test": all_test_reports,
