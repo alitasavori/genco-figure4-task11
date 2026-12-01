@@ -26,10 +26,12 @@ from piggn_grit_v10.periodic_diagnostics import (
     wants_periodic_diagnostics,
 )
 from piggn_grit_v10.rpe import (
+    A4_EXPERIMENT_TAG,
     DEFAULT_RPE_ALPHA,
     DEFAULT_RPE_VARIANT,
     RpeNormStats,
     active_rpe_feature_names,
+    active_rpe_variant,
     channel_stats_report,
     compute_spectral_rpe,
     configure_rpe,
@@ -118,32 +120,54 @@ def fraction_slug(fraction: float) -> str:
 
 # Untagged folder from early Colab runs (before fraction-tagged outs).
 LEGACY_OUT_DIR = Path("results/piggn_grit_v10_case57_pfdelta")
-EXPERIMENT_OUT_PREFIX = "piggn_grit_v10_case57_pfdelta"
+V10_OUT_PREFIX = "piggn_grit_v10_case57_pfdelta"
+# A4 / sqrt-gram: distinct stem so resume never picks A0–A3 / legacy last.pt.
+A4_OUT_PREFIX = "piggn_grit_v11_case57_rpe_sqrtgram"
+# Back-compat alias (A0–A3 family). Prefer ``experiment_out_prefix``.
+EXPERIMENT_OUT_PREFIX = V10_OUT_PREFIX
 
 
-def default_out_dir(fraction: float) -> Path:
-    return Path(f"results/{EXPERIMENT_OUT_PREFIX}_{fraction_slug(fraction)}")
+def experiment_out_prefix(variant: str | None = None) -> str:
+    """Run-folder stem for the active RPE experiment family."""
+    v = normalize_rpe_variant(variant)
+    if v == "a4":
+        return A4_OUT_PREFIX
+    return V10_OUT_PREFIX
 
 
-def candidate_resume_dirs(out_dir: Path, fraction: float) -> list[Path]:
+def default_out_dir(fraction: float, variant: str | None = None) -> Path:
+    prefix = experiment_out_prefix(variant)
+    return Path(f"results/{prefix}_{fraction_slug(fraction)}")
+
+
+def candidate_resume_dirs(
+    out_dir: Path,
+    fraction: float,
+    *,
+    variant: str | None = None,
+) -> list[Path]:
     """Ordered unique run folders that may hold a compatible ``seed_*/last.pt``.
 
-    Prefer the current fraction-tagged out, then legacy untagged, then other
-    ``…_pfdelta_f*`` siblings of the same experiment stem (architecture is
-    shared across DATA_FRACTION).
+    Prefer the current fraction-tagged out, then (A0–A3 only) legacy untagged,
+    then other siblings of the **same experiment stem**. A4 never falls back to
+    ``…_pfdelta`` / legacy v10 folders.
     """
-    tagged = default_out_dir(fraction)
-    ordered: list[Path] = [Path(out_dir), tagged, LEGACY_OUT_DIR]
-    parent = LEGACY_OUT_DIR.parent
+    v = normalize_rpe_variant(variant)
+    prefix = experiment_out_prefix(v)
+    tagged = default_out_dir(fraction, variant=v)
+    ordered: list[Path] = [Path(out_dir), tagged]
+    if v != "a4":
+        ordered.append(LEGACY_OUT_DIR)
+    parent = Path("results")
     if parent.is_dir():
         siblings: list[tuple[float, Path]] = []
         for child in parent.iterdir():
             if not child.is_dir():
                 continue
             name = child.name
-            if name == LEGACY_OUT_DIR.name:
+            if v != "a4" and name == LEGACY_OUT_DIR.name:
                 continue
-            if not name.startswith(f"{EXPERIMENT_OUT_PREFIX}_"):
+            if not name.startswith(f"{prefix}_"):
                 continue
             mtime = 0.0
             for last in child.glob("seed_*/last.pt"):
@@ -171,11 +195,12 @@ def iter_resume_checkpoints(
     *,
     fraction: float,
     seed: int,
+    variant: str | None = None,
 ) -> tuple[list[Path], list[Path]]:
     """Return ``(existing last.pt paths in search order, searched seed dirs)``."""
     searched: list[Path] = []
     found: list[Path] = []
-    for root in candidate_resume_dirs(out_dir, fraction):
+    for root in candidate_resume_dirs(out_dir, fraction, variant=variant):
         seed_root = root / f"seed_{seed}"
         searched.append(seed_root)
         last = seed_root / "last.pt"
@@ -189,9 +214,12 @@ def resolve_resume_checkpoint(
     *,
     fraction: float,
     seed: int,
+    variant: str | None = None,
 ) -> tuple[Path | None, list[Path]]:
     """Return ``(first last.pt path or None, searched seed dirs)``."""
-    found, searched = iter_resume_checkpoints(out_dir, fraction=fraction, seed=seed)
+    found, searched = iter_resume_checkpoints(
+        out_dir, fraction=fraction, seed=seed, variant=variant
+    )
     return (found[0] if found else None), searched
 
 
@@ -206,8 +234,13 @@ def _save_checkpoint(
     rpe_norm: RpeNormStats | None,
     val_pbl: float | None = None,
     optimizer: torch.optim.Optimizer | None = None,
+    rpe_variant: str | None = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    variant = normalize_rpe_variant(
+        rpe_variant if rpe_variant is not None else active_rpe_variant()
+    )
+    channels = int(getattr(cfg, "rpe_dim", 0) or rpe_channels_for_variant(variant))
     payload = {
         "model": model.state_dict(),
         "config": cfg,
@@ -215,6 +248,9 @@ def _save_checkpoint(
         "epoch": epoch,
         "epochs": epochs,
         "rpe_norm": _rpe_norm_state(rpe_norm),
+        "rpe_variant": variant,
+        "rpe_channels": channels,
+        "experiment_tag": A4_EXPERIMENT_TAG if variant == "a4" else None,
     }
     if val_pbl is not None:
         payload["val_pbl_mean"] = float(val_pbl)
@@ -247,25 +283,54 @@ def _append_pbl_history(history: list[dict[str, float]], row: dict[str, float]) 
     history.append(row)
 
 
-def _checkpoint_config_compatible(payload: dict, model: PiGnnGritV10) -> str | None:
-    """Return a short reason if checkpoint config is incompatible, else None."""
+def _checkpoint_config_compatible(
+    payload: dict,
+    model: PiGnnGritV10,
+    *,
+    rpe_variant: str | None = None,
+) -> str | None:
+    """Return a short reason if checkpoint config is incompatible, else None.
+
+    Strictly rejects RPE channel-count / variant mismatches when the checkpoint
+    records them (prevents loading A2 12-ch into A4 6-ch and vice versa).
+    """
+    mismatches: list[str] = []
+    want_variant = (
+        normalize_rpe_variant(rpe_variant)
+        if rpe_variant is not None
+        else None
+    )
+    ckpt_variant = payload.get("rpe_variant")
+    if ckpt_variant is not None and want_variant is not None:
+        try:
+            got_v = normalize_rpe_variant(str(ckpt_variant))
+        except ValueError:
+            got_v = str(ckpt_variant).strip().lower()
+        if got_v != want_variant:
+            mismatches.append(f"rpe_variant: ckpt={ckpt_variant!r} now={want_variant!r}")
+    ckpt_channels = payload.get("rpe_channels")
+    want_channels = int(getattr(model.cfg, "rpe_dim", 0) or 0)
+    if ckpt_channels is not None and want_channels > 0:
+        if int(ckpt_channels) != want_channels:
+            mismatches.append(
+                f"rpe_channels: ckpt={ckpt_channels!r} now={want_channels!r}"
+            )
+
     cfg = payload.get("config")
-    if cfg is None:
-        return None
-    want = model.cfg
-    fields = ("d", "d_e", "d_p", "k_layers", "heads", "rpe_dim")
-    if isinstance(cfg, PiGnnGritConfig):
-        got = {k: getattr(cfg, k, None) for k in fields}
-    elif isinstance(cfg, dict):
-        got = {k: cfg.get(k) for k in fields if k in cfg}
-    else:
-        return None
-    mismatches = []
-    for key, val in got.items():
-        if val is None:
-            continue
-        if int(val) != int(getattr(want, key)):
-            mismatches.append(f"{key}: ckpt={val!r} now={getattr(want, key)!r}")
+    if cfg is not None:
+        want = model.cfg
+        fields = ("d", "d_e", "d_p", "k_layers", "heads", "rpe_dim")
+        if isinstance(cfg, PiGnnGritConfig):
+            got = {k: getattr(cfg, k, None) for k in fields}
+        elif isinstance(cfg, dict):
+            got = {k: cfg.get(k) for k in fields if k in cfg}
+        else:
+            got = {}
+        for key, val in got.items():
+            if val is None:
+                continue
+            if int(val) != int(getattr(want, key)):
+                mismatches.append(f"{key}: ckpt={val!r} now={getattr(want, key)!r}")
     if mismatches:
         return "config mismatch (" + "; ".join(mismatches) + ")"
     return None
@@ -278,6 +343,7 @@ def _try_load_resume_payload(
     opt: torch.optim.Optimizer,
     device: torch.device,
     quiet: bool = False,
+    rpe_variant: str | None = None,
 ) -> tuple[dict | None, str | None]:
     """Try to load ``last.pt``. Returns ``(payload, error_reason)``."""
     try:
@@ -291,7 +357,9 @@ def _try_load_resume_payload(
         return None, f"load failed: {exc}"
     if not isinstance(payload, dict) or "model" not in payload:
         return None, "missing model weights"
-    cfg_reason = _checkpoint_config_compatible(payload, model)
+    cfg_reason = _checkpoint_config_compatible(
+        payload, model, rpe_variant=rpe_variant
+    )
     if cfg_reason is not None:
         return None, cfg_reason
     try:
@@ -324,10 +392,12 @@ def _try_resume(
     device: torch.device,
     epochs: int,
     allow_resume: bool,
+    rpe_variant: str | None = None,
 ) -> tuple[int, list[dict[str, float]]]:
     """Load ``last.pt`` from current or legacy/sibling run dirs. Returns (start_epoch, pbl_history)."""
     pbl_history = _load_pbl_history(seed_dir)
     local_last = seed_dir / "last.pt"
+    variant = normalize_rpe_variant(rpe_variant) if rpe_variant is not None else None
     if not allow_resume:
         if local_last.is_file():
             print(
@@ -338,7 +408,9 @@ def _try_resume(
             print("[piggn] resume disabled — starting epoch 1", flush=True)
         return 1, []
 
-    candidates, searched = iter_resume_checkpoints(out_dir, fraction=fraction, seed=seed)
+    candidates, searched = iter_resume_checkpoints(
+        out_dir, fraction=fraction, seed=seed, variant=variant
+    )
     if not candidates:
         dirs_s = ", ".join(str(p) for p in searched) or str(seed_dir)
         print(
@@ -360,7 +432,12 @@ def _try_resume(
         except Exception:  # noqa: BLE001
             pass
         trial_payload, err = _try_load_resume_payload(
-            cand, model=model, opt=opt, device=device, quiet=True
+            cand,
+            model=model,
+            opt=opt,
+            device=device,
+            quiet=True,
+            rpe_variant=variant,
         )
         if trial_payload is None:
             skip_notes.append(f"{cand} ({err})")
@@ -393,7 +470,12 @@ def _try_resume(
     except Exception:  # noqa: BLE001
         pass
     payload, err = _try_load_resume_payload(
-        last_path, model=model, opt=opt, device=device, quiet=False
+        last_path,
+        model=model,
+        opt=opt,
+        device=device,
+        quiet=False,
+        rpe_variant=variant,
     )
     if payload is None:
         print(
@@ -458,6 +540,8 @@ def _ensure_run_config(
         "rpe_alpha": float(rpe_alpha),
         "rpe_channels": channels,
         "rpe_standardize": bool(variant_uses_standardization(variant)),
+        "experiment_tag": A4_EXPERIMENT_TAG if variant == "a4" else "v1.0",
+        "out_prefix": experiment_out_prefix(variant),
     }
     if path.is_file():
         try:
@@ -533,6 +617,9 @@ def train_one_seed(
     fig_dir.mkdir(parents=True, exist_ok=True)
     n_steps_est = max(1, (n_train + batch_size - 1) // batch_size)
     fraction = float(data_fraction) if data_fraction is not None else parse_data_fraction()
+    seed_rpe_variant = normalize_rpe_variant(
+        getattr(train_cache, "rpe_variant", None) or active_rpe_variant()
+    )
     start_epoch, pbl_history = _try_resume(
         seed_dir=seed_dir,
         out_dir=out_dir,
@@ -543,6 +630,7 @@ def train_one_seed(
         device=device,
         epochs=epochs,
         allow_resume=allow_resume,
+        rpe_variant=seed_rpe_variant,
     )
     last_test: dict[str, dict[str, float]] = {}
     print(f"[piggn] checkpoints → {seed_dir.resolve()}", flush=True)
@@ -1098,7 +1186,10 @@ def main() -> None:
         "--out",
         type=Path,
         default=None,
-        help="Run folder (default results/piggn_grit_v10_case57_pfdelta_f<fraction>)",
+        help=(
+            "Run folder (default results/piggn_grit_v11_case57_rpe_sqrtgram_f<fraction> "
+            "for A4; A0–A3 use …/piggn_grit_v10_case57_pfdelta_f<fraction>)"
+        ),
     )
     p.add_argument("--data-fraction", type=float, default=None)
     p.add_argument("--batch-size", type=int, default=None, help="Effective optimizer batch size")
@@ -1113,7 +1204,10 @@ def main() -> None:
         "--rpe-variant",
         type=str,
         default=None,
-        help="Spectral RPE variant: a0|a1|a2|a3 (default a2; env PIGGN_RPE_VARIANT)",
+        help=(
+            "Spectral RPE variant: a0|a1|a2|a3|a4 (aliases: sqrt_gram). "
+            f"Default {DEFAULT_RPE_VARIANT} ({A4_EXPERIMENT_TAG}); env PIGGN_RPE_VARIANT"
+        ),
     )
     p.add_argument(
         "--rpe-alpha",
@@ -1181,7 +1275,7 @@ def main() -> None:
     if args.rpe_alpha is not None:
         os.environ["PIGGN_RPE_ALPHA"] = str(args.rpe_alpha)
 
-    # Resolve RPE variant: CLI > env > default A2. Legacy --rpe-norm with a0 → a1.
+    # Resolve RPE variant: CLI > env > default A4 (sqrt-gram). Legacy --rpe-norm with a0 → a1.
     rpe_variant_raw = (
         args.rpe_variant
         or os.environ.get("PIGGN_RPE_VARIANT")
@@ -1197,6 +1291,7 @@ def main() -> None:
         else os.environ.get("PIGGN_RPE_ALPHA", DEFAULT_RPE_ALPHA)
     )
     rpe_variant, rpe_alpha, rpe_channels = configure_rpe(rpe_variant, rpe_alpha)
+    out_prefix = experiment_out_prefix(rpe_variant)
 
     fraction = parse_data_fraction()
     epochs = args.epochs if args.epochs is not None else parse_epochs()
@@ -1207,7 +1302,9 @@ def main() -> None:
         else int(os.environ.get("PIGGN_BATCH_SIZE", "32"))
     )
     device = torch.device(args.device)
-    out_dir = Path(args.out) if args.out is not None else default_out_dir(fraction)
+    out_dir = (
+        Path(args.out) if args.out is not None else default_out_dir(fraction, variant=rpe_variant)
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
     scales = dict(DEFAULT_SUPERVISED_SCALES)
     allow_resume = not (
@@ -1224,6 +1321,13 @@ def main() -> None:
         f"(DATA_FRACTION={fraction}). Train disjoint from valid; test N/N-1/N-2 untouched.",
         flush=True,
     )
+    if rpe_variant == "a4":
+        print(
+            f"[piggn] experiment_tag={A4_EXPERIMENT_TAG}  rpe_variant=a4 (sqrt_gram)  "
+            "raw 6-ch Z / (ZᴴZ)^{1/2} / (ZZᴴ)^{1/2} — fresh out_dir stem "
+            f"{A4_OUT_PREFIX}_f* (no resume fallback to A0–A3 / legacy pfdelta).",
+            flush=True,
+        )
     micro_batch = (
         args.micro_batch
         if args.micro_batch is not None
@@ -1238,10 +1342,15 @@ def main() -> None:
         flush=True,
     )
     print(f"[piggn] out → {out_dir.resolve()}  resume={'on' if allow_resume else 'off'}", flush=True)
-    if allow_resume:
+    if allow_resume and rpe_variant == "a4":
+        print(
+            f"[piggn] resume searches only {out_prefix}_f* (never legacy …_pfdelta).",
+            flush=True,
+        )
+    elif allow_resume:
         print(
             "[piggn] resume will fall back to legacy/untagged and sibling "
-            f"{EXPERIMENT_OUT_PREFIX}_f* checkpoints if current out has no last.pt",
+            f"{out_prefix}_f* checkpoints if current out has no last.pt",
             flush=True,
         )
     if batch_size > 64 and micro_batch == batch_size:
@@ -1289,7 +1398,7 @@ def main() -> None:
         flush=True,
     )
 
-    # A1/A2/A3: always fit μ,s on train topologies; A0: raw (no std).
+    # A1/A2/A3: fit μ,s on train topologies; A0/A4: raw (no std).
     rpe_norm = fit_rpe_norm_from_split(
         train_split, rpe_variant=rpe_variant, rpe_alpha=rpe_alpha
     )
@@ -1401,6 +1510,8 @@ def main() -> None:
         "rpe_variant": rpe_variant,
         "rpe_alpha": float(rpe_alpha),
         "rpe_channels": int(rpe_channels),
+        "experiment_tag": A4_EXPERIMENT_TAG if rpe_variant == "a4" else "v1.0",
+        "out_prefix": out_prefix,
         "out": str(out_dir.resolve()),
         "test": all_test_reports,
         "figures": str((out_dir / "results").resolve()),

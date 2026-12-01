@@ -1,15 +1,21 @@
-"""Spectral RPE from full Ybus (A0–A3 variants).
+"""Spectral RPE from full Ybus (A0–A4 variants).
 
 Variants (``rpe_variant``):
   A0 — original raw 6-ch Moore–Penrose RPE (Re/Im of Z, Z^H Z, Z Z^H)
   A1 — same 6-ch + channel-wise standardization (train μ,s)
-  A2 — spectrally separated (dom+rem) 12-ch + standardization  [default]
+  A2 — spectrally separated (dom+rem) 12-ch + standardization
   A3 — fractional spectral weighting α on 6-ch + standardization
+  A4 — sqrt-gram 6-ch (default): Z, (Z^H Z)^{1/2}, (Z Z^H)^{1/2} via Σ†
+       aliases: ``sqrt_gram``, ``sqrtgram``. Raw (no std) like A0.
+       Experiment tag: ``v1.1-sqrtgram``.
 
 SVD uses Y = U Σ V^H; Z = V Σ† U^H. Singular values for A2 are sorted
 **increasing** so σ_1 is the smallest retained mode (largest 1/σ in Z).
 Degenerate groups stay with the dominant band. No nonzero retained mode
 is discarded: Z_dom + Z_rem = Z (and same for Z^H Z / Z Z^H) up to tol.
+
+A4 replaces Gram matrices Z^H Z / ZZ^H with their Hermitian square roots
+U Σ† U^H and V Σ† V^H (same |Σ†| spectrum / Frobenius energy as Z).
 """
 
 from __future__ import annotations
@@ -29,6 +35,14 @@ RPE_FEATURE_NAMES: tuple[str, ...] = (
     "ZZH_Re",
     "ZZH_Im",
 )
+RPE_FEATURE_NAMES_A4: tuple[str, ...] = (
+    "Z_Re",
+    "Z_Im",
+    "RII_Re",
+    "RII_Im",
+    "RVV_Re",
+    "RVV_Im",
+)
 RPE_FEATURE_NAMES_12: tuple[str, ...] = (
     "Z_dom_Re",
     "Z_dom_Im",
@@ -43,21 +57,29 @@ RPE_FEATURE_NAMES_12: tuple[str, ...] = (
     "RVV_rem_Re",
     "RVV_rem_Im",
 )
-# Legacy constant: A0/A1/A3 width. Prefer ``rpe_channels_for_variant``.
+# Legacy constant: A0/A1/A3/A4 width. Prefer ``rpe_channels_for_variant``.
 RPE_DIM = len(RPE_FEATURE_NAMES)
 
-RPE_VARIANTS = frozenset({"a0", "a1", "a2", "a3"})
-DEFAULT_RPE_VARIANT = "a2"
+RPE_VARIANT_ALIASES: dict[str, str] = {
+    "sqrt_gram": "a4",
+    "sqrtgram": "a4",
+    "a4_sqrtgram": "a4",
+}
+RPE_VARIANTS = frozenset({"a0", "a1", "a2", "a3", "a4"})
+DEFAULT_RPE_VARIANT = "a4"
 DEFAULT_RPE_ALPHA = 0.5
 DEFAULT_SVD_RCOND = 1e-12
 DEFAULT_DOM_TOL = 1e-8
+# Human-facing experiment brand for A4 (logs / run_config / notebook).
+A4_EXPERIMENT_TAG = "v1.1-sqrtgram"
 
 _ACTIVE_VARIANT = DEFAULT_RPE_VARIANT
 _ACTIVE_ALPHA = DEFAULT_RPE_ALPHA
 
 
 def normalize_rpe_variant(variant: str | None) -> str:
-    v = (variant or DEFAULT_RPE_VARIANT).strip().lower()
+    raw = (variant or DEFAULT_RPE_VARIANT).strip().lower()
+    v = RPE_VARIANT_ALIASES.get(raw, raw)
     if v not in RPE_VARIANTS:
         raise ValueError(f"rpe_variant must be one of {sorted(RPE_VARIANTS)}, got {variant!r}")
     return v
@@ -70,10 +92,15 @@ def rpe_channels_for_variant(variant: str | None = None) -> int:
 
 def rpe_feature_names_for_variant(variant: str | None = None) -> tuple[str, ...]:
     v = normalize_rpe_variant(variant)
-    return RPE_FEATURE_NAMES_12 if v == "a2" else RPE_FEATURE_NAMES
+    if v == "a2":
+        return RPE_FEATURE_NAMES_12
+    if v == "a4":
+        return RPE_FEATURE_NAMES_A4
+    return RPE_FEATURE_NAMES
 
 
 def variant_uses_standardization(variant: str | None = None) -> bool:
+    # A4 is raw equal-energy complex matrices (user formula); A1/A2/A3 standardize.
     return normalize_rpe_variant(variant) in ("a1", "a2", "a3")
 
 
@@ -263,6 +290,30 @@ def fractional_spectral_matrices(
     return {"Z": z, "RII": rii, "RVV": rvv, "s": s, "U": u, "V": v}
 
 
+def sqrt_gram_matrices(
+    ybus: np.ndarray,
+    *,
+    rcond: float = DEFAULT_SVD_RCOND,
+) -> dict[str, np.ndarray]:
+    """A4 / sqrt-gram: Z, (Z^H Z)^{1/2}, (Z Z^H)^{1/2} via retained Σ†.
+
+    With Y = U Σ V^H (nonzero modes kept via ``rcond``):
+      R^VI = Z = V Σ† U^H
+      R^II = (Z^H Z)^{1/2} = U Σ† U^H
+      R^VV = (Z Z^H)^{1/2} = V Σ† V^H
+    """
+    u, s, v, _ = ybus_svd_factors(ybus, rcond=rcond)
+    n = int(np.asarray(ybus).shape[0])
+    if s.size == 0:
+        z = np.zeros((n, n), dtype=np.complex128)
+        return {"Z": z, "RII": z.copy(), "RVV": z.copy(), "s": s, "U": u, "V": v}
+    inv = 1.0 / s
+    z = (v * inv.reshape(1, -1)) @ u.conj().T
+    rii = (u * inv.reshape(1, -1)) @ u.conj().T
+    rvv = (v * inv.reshape(1, -1)) @ v.conj().T
+    return {"Z": z, "RII": rii, "RVV": rvv, "s": s, "U": u, "V": v}
+
+
 def compute_spectral_rpe(
     ybus: np.ndarray,
     rcond: float = DEFAULT_SVD_RCOND,
@@ -288,6 +339,9 @@ def compute_spectral_rpe(
             parts["RVV_dom"],
             parts["RVV_rem"],
         )
+    elif v == "a4":
+        parts = sqrt_gram_matrices(ybus, rcond=rcond)
+        r = _stack_complex_channels(parts["Z"], parts["RII"], parts["RVV"])
     else:  # a3
         parts = fractional_spectral_matrices(ybus, alpha=a, rcond=rcond)
         r = _stack_complex_channels(parts["Z"], parts["RII"], parts["RVV"])

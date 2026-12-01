@@ -30,7 +30,7 @@ def test_candidate_resume_dirs_prefer_current_then_legacy(tmp_path, monkeypatch)
     for d in (legacy, f0p1, f0p5):
         d.mkdir(parents=True)
 
-    dirs = candidate_resume_dirs(f0p5, 0.5)
+    dirs = candidate_resume_dirs(f0p5, 0.5, variant="a2")
     assert dirs[0] == f0p5 or dirs[0].resolve() == f0p5.resolve()
     assert any(p.name == LEGACY_OUT_DIR.name for p in dirs)
     assert any(p.name.endswith("_f0p1") for p in dirs)
@@ -47,7 +47,9 @@ def test_resolve_resume_falls_back_to_legacy(tmp_path, monkeypatch):
     ckpt = seed_legacy / "last.pt"
     ckpt.write_bytes(b"placeholder")
 
-    found, searched = resolve_resume_checkpoint(f0p5, fraction=0.5, seed=0)
+    found, searched = resolve_resume_checkpoint(
+        f0p5, fraction=0.5, seed=0, variant="a2"
+    )
     assert found is not None
     assert found.resolve() == ckpt.resolve()
     assert any(p.name == "seed_0" and "pfdelta_f0p5" in str(p) for p in searched)
@@ -67,7 +69,7 @@ def test_iter_resume_lists_all_fraction_siblings(tmp_path, monkeypatch):
         sd.mkdir(parents=True)
         (sd / "last.pt").write_bytes(b"x")
 
-    found, _ = iter_resume_checkpoints(f0p5, fraction=0.5, seed=0)
+    found, _ = iter_resume_checkpoints(f0p5, fraction=0.5, seed=0, variant="a2")
     assert len(found) >= 3
     assert found[0].parent.parent.name.endswith("_f0p5")
 
@@ -110,6 +112,7 @@ def test_try_resume_continues_from_legacy_epoch(tmp_path, monkeypatch):
         device=torch.device("cpu"),
         epochs=100,
         allow_resume=True,
+        rpe_variant="a2",
     )
     assert start == 25
     assert hist == []
@@ -121,7 +124,7 @@ def test_try_resume_continues_from_legacy_epoch(tmp_path, monkeypatch):
 def test_try_resume_prefers_higher_epoch_among_candidates(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     results = tmp_path / "results"
-    out = default_out_dir(0.5)
+    out = default_out_dir(0.5, variant="a2")
     legacy = LEGACY_OUT_DIR
     out_seed = out / "seed_0"
     legacy_seed = legacy / "seed_0"
@@ -172,6 +175,7 @@ def test_try_resume_prefers_higher_epoch_among_candidates(tmp_path, monkeypatch)
         device=torch.device("cpu"),
         epochs=100,
         allow_resume=True,
+        rpe_variant="a2",
     )
     assert start == 25
     for a, b in zip(model_hi.state_dict().values(), model.state_dict().values()):
@@ -180,7 +184,7 @@ def test_try_resume_prefers_higher_epoch_among_candidates(tmp_path, monkeypatch)
 
 def test_try_resume_loud_cold_start_when_missing(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
-    out = default_out_dir(0.5)
+    out = default_out_dir(0.5, variant="a4")
     seed_dir = out / "seed_0"
     seed_dir.mkdir(parents=True)
     model = PiGnnGritV10()
@@ -195,8 +199,54 @@ def test_try_resume_loud_cold_start_when_missing(tmp_path, monkeypatch, capsys):
         device=torch.device("cpu"),
         epochs=100,
         allow_resume=True,
+        rpe_variant="a4",
     )
     assert start == 1
     captured = capsys.readouterr().out
     assert "resume: no last.pt" in captured
     assert "starting epoch 1" in captured
+
+
+def test_a4_rejects_wrong_variant_checkpoint(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    out = default_out_dir(0.5, variant="a4")
+    seed_dir = out / "seed_0"
+    seed_dir.mkdir(parents=True)
+
+    from piggn_grit_v10.rpe import configure_rpe, rpe_channels_for_variant
+
+    configure_rpe("a2")
+    cfg_a2 = PiGnnGritConfig(rpe_dim=rpe_channels_for_variant("a2"))
+    model_a2 = PiGnnGritV10(cfg_a2)
+    opt_a2 = torch.optim.AdamW(model_a2.parameters(), lr=1e-3)
+    torch.save(
+        {
+            "model": model_a2.state_dict(),
+            "optimizer": opt_a2.state_dict(),
+            "config": cfg_a2,
+            "epoch": 12,
+            "epochs": 100,
+            "rpe_variant": "a2",
+            "rpe_channels": 12,
+        },
+        seed_dir / "last.pt",
+    )
+
+    configure_rpe("a4")
+    cfg_a4 = PiGnnGritConfig(rpe_dim=6)
+    model = PiGnnGritV10(cfg_a4)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    start, _ = _try_resume(
+        seed_dir=seed_dir,
+        out_dir=out,
+        fraction=0.5,
+        seed=0,
+        model=model,
+        opt=opt,
+        device=torch.device("cpu"),
+        epochs=100,
+        allow_resume=True,
+        rpe_variant="a4",
+    )
+    assert start == 1
+    configure_rpe("a4")

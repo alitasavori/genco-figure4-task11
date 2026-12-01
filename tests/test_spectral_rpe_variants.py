@@ -1,4 +1,4 @@
-"""Unit tests for A0–A3 spectral RPE variants."""
+"""Unit tests for A0–A4 spectral RPE variants."""
 
 from __future__ import annotations
 
@@ -12,15 +12,26 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from piggn_grit_v10.rpe import (  # noqa: E402
+    DEFAULT_RPE_VARIANT,
     RPE_DIM,
     RpeNormStats,
     compute_spectral_rpe,
     configure_rpe,
     fit_rpe_norm_stats,
     fractional_spectral_matrices,
+    normalize_rpe_variant,
     rpe_channels_for_variant,
     spectral_energy_diagnostics,
     spectral_split_matrices,
+    sqrt_gram_matrices,
+    variant_uses_standardization,
+)
+from piggn_grit_v10.train_pfdelta_task11 import (  # noqa: E402
+    A4_OUT_PREFIX,
+    V10_OUT_PREFIX,
+    candidate_resume_dirs,
+    default_out_dir,
+    experiment_out_prefix,
 )
 
 
@@ -52,7 +63,7 @@ def test_a0_matches_legacy_pinv_six():
         assert np.allclose(got, ref, atol=1e-5, rtol=1e-5)
         assert rpe_channels_for_variant("a0") == RPE_DIM == 6
     finally:
-        configure_rpe("a2")
+        configure_rpe(DEFAULT_RPE_VARIANT)
 
 
 def test_a2_twelve_channels_and_reconstruction():
@@ -91,6 +102,35 @@ def test_a3_alpha_path():
         assert np.isfinite(parts["Z"]).all()
 
 
+def test_a4_sqrt_gram_reconstruction_and_energy():
+    y = _toy_ybus(7, seed=6)
+    parts = sqrt_gram_matrices(y, rcond=1e-12)
+    z, rii, rvv = parts["Z"], parts["RII"], parts["RVV"]
+    # (R^II)^2 ≈ Z^H Z ; (R^VV)^2 ≈ Z Z^H
+    assert np.allclose(rii @ rii, z.conj().T @ z, atol=1e-6, rtol=1e-5)
+    assert np.allclose(rvv @ rvv, z @ z.conj().T, atol=1e-6, rtol=1e-5)
+    # Z matches pinv on retained modes.
+    z_pinv = np.linalg.pinv(y, rcond=1e-12)
+    assert np.allclose(z, z_pinv, atol=1e-6, rtol=1e-5)
+    # Frobenius energy of |Σ†| matches across VI / II / VV.
+    e_z = float(np.linalg.norm(z, "fro") ** 2)
+    e_ii = float(np.linalg.norm(rii, "fro") ** 2)
+    e_vv = float(np.linalg.norm(rvv, "fro") ** 2)
+    assert abs(e_z - e_ii) / max(e_z, 1e-30) < 1e-6
+    assert abs(e_z - e_vv) / max(e_z, 1e-30) < 1e-6
+    s = parts["s"]
+    e_spec = float(np.sum((1.0 / s) ** 2))
+    assert abs(e_z - e_spec) / max(e_spec, 1e-30) < 1e-6
+
+    r = compute_spectral_rpe(y, variant="a4")
+    assert r.shape == (7, 7, 6)
+    assert rpe_channels_for_variant("a4") == 6
+    # Alias resolves to a4.
+    assert normalize_rpe_variant("sqrt_gram") == "a4"
+    assert np.allclose(r, compute_spectral_rpe(y, variant="sqrt_gram"), atol=0.0)
+    assert not variant_uses_standardization("a4")
+
+
 def test_standardization_fit_apply():
     y = _toy_ybus(4, seed=4)
     raw_list = [compute_spectral_rpe(y, variant="a2") for _ in range(3)]
@@ -106,14 +146,39 @@ def test_standardization_fit_apply():
     assert np.allclose(flat.mean(axis=0), 0.0, atol=1e-5)
 
 
-def test_configure_rpe_default_a2():
-    v, a, c = configure_rpe("a2", 0.5)
-    assert v == "a2"
-    assert c == 12
+def test_default_variant_is_a4_sqrt_gram():
+    assert DEFAULT_RPE_VARIANT == "a4"
+    v, a, c = configure_rpe(None, 0.5)
+    assert v == "a4"
+    assert c == 6
     assert abs(a - 0.5) < 1e-12
+    assert experiment_out_prefix("a4") == A4_OUT_PREFIX
+    assert experiment_out_prefix("a2") == V10_OUT_PREFIX
+    assert "rpe_sqrtgram" in str(default_out_dir(1.0, variant="a4"))
+    assert "pfdelta" in str(default_out_dir(1.0, variant="a2"))
+    assert default_out_dir(0.1) != default_out_dir(0.1, variant="a2")
 
 
-@pytest.mark.parametrize("variant,channels", [("a0", 6), ("a1", 6), ("a2", 12), ("a3", 6)])
+def test_a4_resume_dirs_exclude_legacy_pfdelta(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    results = tmp_path / "results"
+    legacy = results / "piggn_grit_v10_case57_pfdelta"
+    a2 = results / "piggn_grit_v10_case57_pfdelta_f1"
+    a4 = results / f"{A4_OUT_PREFIX}_f1"
+    for d in (legacy, a2, a4):
+        d.mkdir(parents=True)
+        (d / "seed_0").mkdir()
+        (d / "seed_0" / "last.pt").write_bytes(b"x")
+    dirs = candidate_resume_dirs(a4, 1.0, variant="a4")
+    names = {p.name for p in dirs}
+    assert A4_OUT_PREFIX + "_f1" in names or any(A4_OUT_PREFIX in p.name for p in dirs)
+    assert not any("pfdelta" in p.name for p in dirs)
+
+
+@pytest.mark.parametrize(
+    "variant,channels",
+    [("a0", 6), ("a1", 6), ("a2", 12), ("a3", 6), ("a4", 6), ("sqrt_gram", 6)],
+)
 def test_variant_channel_counts(variant, channels):
     y = _toy_ybus(4, seed=5)
     r = compute_spectral_rpe(y, variant=variant, alpha=0.25)

@@ -43,9 +43,10 @@ For each scenario topology `Network`: local series edges, shunt row-sums, `Y`, s
   - Diagnostics: `python -m piggn_grit_v10.diagnostics_task11` → `diagnostics/diagnostics_report.json` (+ `overfit_curves.json`, `direct_physics_opt.json`).
   - λ sweep: `python -m piggn_grit_v10.sweep_lambda_physics --lambdas 0,1,3,10,15,30 --epochs 30 --data-fraction 0.1 --seeds 0 --skip-test` → `results/piggn_lambda_sweep_f*/lambda_sweep_summary.json`. Equal-grad heuristic λ≈15; FO lower bound ~2.84.
 
-## RPE variants (A0–A3)
+## RPE variants (A0–A4)
 
-- **Default A2:** 12-ch spectrally separated (dom+rem of Z / ZᴴZ / ZZᴴ) + train-fitted channel standardization. Select via `--rpe-variant a2` / `PIGGN_RPE_VARIANT=a2` / notebook `RPE_VARIANT`.
-- **A0:** original raw 6-ch Moore–Penrose stack. **A1:** same 6-ch + standardization. **A3:** fractional `(Σ†)^α` 6-ch (`--rpe-alpha`, try 0.25 / 0.5) + standardization.
-- Standardization μ,s fit on **train topologies only**, frozen for val/test (A1/A2/A3). Pair encoder / GRIT `η` width follows `rpe_dim` (6 or 12); other hparams unchanged.
-- A2 does not discard nonzero SVD modes; `Z_dom+Z_rem=Z` (and same for RII/RVV) within numerical tol. Ablation zeroes all active channels.
+- **Default A4 (`sqrt_gram`, tag `v1.1-sqrtgram`):** raw 6-ch with `Z = V Σ† Uᴴ`, `Rᴵᴵ = (ZᴴZ)^{1/2} = U Σ† Uᴴ`, `Rⱽⱽ = (ZZᴴ)^{1/2} = V Σ† Vᴴ`. Out dir `results/piggn_grit_v11_case57_rpe_sqrtgram_f*`. Does **not** resume A0–A3 / legacy `…_pfdelta` checkpoints.
+- **A2:** 12-ch spectrally separated (dom+rem of Z / ZᴴZ / ZZᴴ) + train-fitted channel standardization. Select via `--rpe-variant a2`.
+- **A0:** original raw 6-ch Moore–Penrose stack (Z / ZᴴZ / ZZᴴ). **A1:** same 6-ch + standardization. **A3:** fractional `(Σ†)^α` 6-ch (`--rpe-alpha`, try 0.25 / 0.5) + standardization.
+- Standardization μ,s fit on **train topologies only**, frozen for val/test (A1/A2/A3). A4 is raw like A0 (Re/Im channel scales may still differ). Pair encoder / GRIT `η` width follows `rpe_dim` (6 or 12); other hparams unchanged.
+- A2/A4 do not discard nonzero SVD modes. Ablation zeroes all active channels.
