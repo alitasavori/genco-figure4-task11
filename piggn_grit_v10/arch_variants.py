@@ -6,10 +6,11 @@ Selection (env / CLI, same pattern as ``RPE_VARIANT=a5``):
 Rules
 -----
 * ``a5`` (and a0–a4) keep the historical 3-layer default and existing stems.
-* ``a6``–``a13`` are isolated next-gen stems with **5** GNN–GRIT layers by default.
-* Variants are independently selectable — do not combine in one model initially.
-  Orthogonal flags document how A12/A13 (objective) can later compose with
-  architecture variants; combined models are scaffolding-only (Phase 4).
+* ``a6``–``a13`` (including named combo ``a9`` = A7+A8) are isolated next-gen
+  stems with **5** GNN–GRIT layers by default.
+* Named experiments are independently selectable. Orthogonal flags document how
+  A12/A13 (objective) can later compose with architecture variants; further
+  combined stems get new isolated prefixes when enabled.
 * Checkpoint resume rejects cross-variant / cross-stem / mismatched ``k_layers``.
 """
 
@@ -25,7 +26,7 @@ from typing import Any
 
 LEGACY_RPE_VARIANTS = frozenset({"a0", "a1", "a2", "a3", "a4", "a5"})
 NEXTGEN_ARCH_VARIANTS = frozenset(
-    {"a6", "a7", "a8", "a9a", "a9b", "a10", "a11", "a11b", "a12", "a13"}
+    {"a6", "a7", "a8", "a9", "a9a", "a9b", "a10", "a11", "a11b", "a12", "a13"}
 )
 ARCH_VARIANTS = LEGACY_RPE_VARIANTS | NEXTGEN_ARCH_VARIANTS
 
@@ -43,6 +44,12 @@ ARCH_VARIANT_ALIASES: dict[str, str] = {
     "dual_res": "a7",
     "intermediate_sup": "a8",
     "aux_sup": "a8",
+    # Named A7+A8 composition (keeps a9a/a9b as slack-RPE stems).
+    "dual_inter": "a9",
+    "dual_inter_sup": "a9",
+    "a7a8": "a9",
+    "a7_a8": "a9",
+    "a7+a8": "a9",
     "slack_rpe": "a9a",
     "slack_rpe_a": "a9a",
     "slack_rpe_b": "a9b",
@@ -73,6 +80,7 @@ EXPERIMENT_TAGS: dict[str, str] = {
     "a6": "v1.3-a6-rpe-std-k5",
     "a7": "v1.3-a7-dual-res-k5",
     "a8": "v1.3-a8-inter-sup-k5",
+    "a9": "v1.3-a9-dual-inter-k5",
     "a9a": "v1.3-a9a-slack-rpe-k5",
     "a9b": "v1.3-a9b-slack-rpe-k5",
     "a10": "v1.3-a10-edge6-k5",
@@ -89,6 +97,7 @@ OUT_PREFIXES: dict[str, str] = {
     "a6": "piggn_grit_v13_case57_a6_rpe_std_k5",
     "a7": "piggn_grit_v13_case57_a7_dual_res_k5",
     "a8": "piggn_grit_v13_case57_a8_inter_sup_k5",
+    "a9": "piggn_grit_v13_case57_a9_dual_inter_k5",
     "a9a": "piggn_grit_v13_case57_a9a_slack_rpe_k5",
     "a9b": "piggn_grit_v13_case57_a9b_slack_rpe_k5",
     "a10": "piggn_grit_v13_case57_a10_edge6_k5",
@@ -99,14 +108,15 @@ OUT_PREFIXES: dict[str, str] = {
 }
 V10_OUT_PREFIX = "piggn_grit_v10_case57_pfdelta"
 
-# Phase-4 composition notes (do NOT build combined models yet).
+# Composition notes for logs / run_config (named stems stay independently runnable).
 COMBINE_LATER_NOTES = (
-    "Orthogonal composition (future): architecture flags "
-    "(dual_residual / intermediate_sup / complete_edges / signed_elec) "
-    "can combine with objective flags (branch_dtheta_loss / balanced_phys) "
-    "and RPE flags (rpe_channel_std / slack_conditioned). "
-    "Each named experiment remains independently runnable; combined stems "
-    "would get new isolated prefixes when enabled."
+    "Named combo a9 = dual_residual + intermediate_sup (A7+A8). "
+    "Further orthogonal composition (future): architecture flags "
+    "(complete_edges / signed_elec) with objective flags "
+    "(branch_dtheta_loss / balanced_phys) and RPE flags "
+    "(rpe_channel_std / slack_conditioned). "
+    "Each named experiment remains independently runnable; additional "
+    "combined stems get new isolated prefixes when enabled."
 )
 
 
@@ -254,13 +264,15 @@ def resolve_arch_flags(variant: str | None = None, *, k_layers: int | None = Non
     k = int(k_layers) if k_layers is not None else default_k_layers(v)
     rpe_key = rpe_key_for_arch(v)
     channels = rpe_channels_for_arch(v)
+    want_dual = v in ("a7", "a9")
+    want_inter = v in ("a8", "a9")
     return ArchFlags(
         variant=v,
         rpe_key=rpe_key,
         rpe_channels=channels,
         rpe_channel_std=(v == "a6") or (v in ("a1", "a2", "a3")),
-        dual_residual=(v == "a7"),
-        intermediate_sup=(v == "a8"),
+        dual_residual=want_dual,
+        intermediate_sup=want_inter,
         complete_edges=(v == "a10"),
         edge_raw_dim=6 if v == "a10" else 2,
         signed_elec=(v in ("a11", "a11b")),
@@ -271,7 +283,7 @@ def resolve_arch_flags(variant: str | None = None, *, k_layers: int | None = Non
         isolated=is_isolated_arch_variant(v),
         experiment_tag=experiment_tag_for_arch(v),
         out_prefix=out_prefix_for_arch(v),
-        a8_beta=parse_a8_beta(k) if v == "a8" else tuple(),
+        a8_beta=parse_a8_beta(k) if want_inter else tuple(),
         gamma_theta_default=float(os.environ.get("PIGGN_GAMMA_THETA", "0.1") or 0.1),
     )
 

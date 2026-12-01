@@ -18,6 +18,7 @@ from piggn_grit_v10.arch_variants import (
     is_isolated_arch_variant,
     normalize_arch_variant,
     out_prefix_for_arch,
+    parse_a8_beta,
     parse_arch_variant_from_env,
     resolve_arch_flags,
     rpe_key_for_arch,
@@ -349,6 +350,12 @@ def _save_checkpoint(
         "experiment_tag": experiment_tag_for_arch(arch)
         or experiment_tag_for_variant(rpe_key),
     }
+    # Persist A8/A9 intermediate-sup betas alongside arch metadata.
+    a8_beta = getattr(cfg, "a8_beta", None)
+    if a8_beta:
+        payload["a8_beta"] = [float(x) for x in a8_beta]
+    elif bool(getattr(cfg, "intermediate_sup", False)):
+        payload["a8_beta"] = list(parse_a8_beta(int(getattr(cfg, "k_layers", 5))))
     if val_pbl is not None:
         payload["val_pbl_mean"] = float(val_pbl)
     if optimizer is not None:
@@ -741,7 +748,8 @@ def _ensure_run_config(
         if rpe_channels is not None
         else resolve_arch_flags(arch).rpe_channels
     )
-    k = int(k_layers) if k_layers is not None else resolve_arch_flags(arch).k_layers
+    flags = resolve_arch_flags(arch, k_layers=k_layers)
+    k = int(k_layers) if k_layers is not None else flags.k_layers
     wanted = {
         "data_fraction": float(fraction),
         "epochs": int(epochs),
@@ -761,6 +769,10 @@ def _ensure_run_config(
         "out_prefix": experiment_out_prefix(arch),
         "combine_later": COMBINE_LATER_NOTES,
     }
+    if flags.intermediate_sup:
+        wanted["a8_beta"] = list(flags.a8_beta or parse_a8_beta(k))
+        wanted["dual_residual"] = bool(flags.dual_residual)
+        wanted["intermediate_sup"] = True
     if path.is_file():
         try:
             old = json.loads(path.read_text(encoding="utf-8"))
@@ -1602,8 +1614,8 @@ def main() -> None:
         type=str,
         default=None,
         help=(
-            "Legacy RPE / arch selector: a0|a1|a2|a3|a4|a5|a6|a7|a8|a9a|a9b|a10|a11|a11b|a12|a13 "
-            "(aliases: sqrt_gram, sigma_mhalf, …). Prefer --arch-variant. "
+            "Legacy RPE / arch selector: a0|a1|a2|a3|a4|a5|a6|a7|a8|a9|a9a|a9b|a10|a11|a11b|a12|a13 "
+            "(aliases: sqrt_gram, sigma_mhalf, dual_inter, …). Prefer --arch-variant. "
             f"Default {DEFAULT_RPE_VARIANT} ({A4_EXPERIMENT_TAG}); env PIGGN_RPE_VARIANT"
         ),
     )
@@ -1612,8 +1624,9 @@ def main() -> None:
         type=str,
         default=None,
         help=(
-            "Next-gen experiment: a5 (baseline 3L) | a6–a13 (isolated 5L stems). "
-            "Env: ARCH_VARIANT / PIGGN_ARCH_VARIANT. Independently selectable; not combined."
+            "Next-gen experiment: a5 (baseline 3L) | a6–a13 (isolated 5L stems; "
+            "a9 = A7 dual residual + A8 intermediate supervision). "
+            "Env: ARCH_VARIANT / PIGGN_ARCH_VARIANT."
         ),
     )
     p.add_argument(

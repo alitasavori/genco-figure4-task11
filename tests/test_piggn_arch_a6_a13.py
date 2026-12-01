@@ -161,6 +161,9 @@ def test_variant_stem_isolation(tmp_path, monkeypatch):
         "a5": A5_OUT_PREFIX,
         "a6": out_prefix_for_arch("a6"),
         "a7": out_prefix_for_arch("a7"),
+        "a8": out_prefix_for_arch("a8"),
+        "a9": out_prefix_for_arch("a9"),
+        "a9a": out_prefix_for_arch("a9a"),
         "a10": out_prefix_for_arch("a10"),
         "a12": out_prefix_for_arch("a12"),
     }
@@ -239,7 +242,64 @@ def test_a8_aux_decoders_present():
     assert len(m.aux_decoders) == 5
 
 
-@pytest.mark.parametrize("v", ["a6", "a7", "a8", "a9a", "a9b", "a10", "a11", "a11b", "a12", "a13"])
+def test_a9_dual_inter_flags_and_forward():
+    """a9 = A7 dual residual + A8 intermediate supervision (plain A5 RPE)."""
+    for alias in ("a9", "dual_inter", "a7a8"):
+        assert normalize_arch_variant(alias) == "a9"
+    flags = resolve_arch_flags("a9")
+    assert flags.variant == "a9"
+    assert flags.dual_residual is True
+    assert flags.intermediate_sup is True
+    assert flags.rpe_key == "a5"
+    assert flags.rpe_channel_std is False
+    assert flags.k_layers == 5
+    assert flags.a8_beta == A8_BETA_K5
+    assert flags.experiment_tag == "v1.3-a9-dual-inter-k5"
+    assert flags.out_prefix == "piggn_grit_v13_case57_a9_dual_inter_k5"
+    # a9a/a9b remain distinct slack-RPE stems.
+    assert resolve_arch_flags("a9a").dual_residual is False
+    assert resolve_arch_flags("a9a").intermediate_sup is False
+    assert out_prefix_for_arch("a9a") != out_prefix_for_arch("a9")
+
+    cfg = PiGnnGritConfig.from_arch("a9")
+    assert cfg.dual_residual and cfg.intermediate_sup
+    m = PiGnnGritV10(cfg)
+    assert isinstance(m.layers[0], DualResidualCompositeLayer)
+    assert m.aux_decoders is not None
+    assert len(m.aux_decoders) == 5
+    assert m.a8_loss_weights() == A8_BETA_K5
+
+    n, d = 4, cfg.d
+    types = torch.tensor([0, 0, 1, 2])
+    x0 = torch.randn(2, n, 4)
+    x0[..., 2] = x0[..., 2].abs() + 0.8
+    edge_index = torch.tensor([[0, 1, 2], [1, 2, 0]], dtype=torch.long)
+    edge_attr = torch.randn(3, cfg.edge_raw_dim)
+    spectral_rpe = torch.randn(n, n, cfg.rpe_dim)
+    island = torch.ones(n, n, dtype=torch.bool)
+    pred, extras = m.forward_batch(
+        x0=x0,
+        types=types,
+        edge_attr=edge_attr,
+        edge_index=edge_index,
+        spectral_rpe=spectral_rpe,
+        island_mask=island,
+        ground_index=n,
+        num_buses=n,
+        return_aux_preds=True,
+    )
+    assert pred.shape == (2, n, 4)
+    assert len(extras["aux_preds"]) == 5
+    assert extras["a8_beta"] == list(A8_BETA_K5)
+    # Aux preds must carry grads through dual-residual trunk.
+    loss = sum(p.sum() for p in extras["aux_preds"]) + pred.sum()
+    loss.backward()
+    assert any(p.grad is not None and float(p.grad.abs().sum()) > 0 for p in m.parameters())
+
+
+@pytest.mark.parametrize(
+    "v", ["a6", "a7", "a8", "a9", "a9a", "a9b", "a10", "a11", "a11b", "a12", "a13"]
+)
 def test_nextgen_isolated_and_selectable(v):
     assert is_isolated_arch_variant(v)
     assert normalize_arch_variant(v) == v

@@ -283,14 +283,12 @@ class PiGnnGritV10(nn.Module):
                 if return_intermediates:
                     layer_infos.append(info)
                 if want_aux:
-                    # Aux decode from layer hidden state; do NOT feed preds back.
+                    # Aux decode from live layer hidden state; do NOT feed preds back.
+                    # Prefer `h` slice over info["h_phys"] — diagnostic dumps detach.
                     if batched:
                         h_phys_l = h[:, :num_buses]
                     else:
                         h_phys_l = h[:num_buses]
-                    # Prefer explicit h_phys from info when present.
-                    if isinstance(info, dict) and "h_phys" in info and not batched:
-                        h_phys_l = info["h_phys"]
                     aux_preds.append(self._decode_aux(li, h_phys_l, x0, types))
             else:
                 h, p_dyn = out
