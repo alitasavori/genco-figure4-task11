@@ -785,7 +785,9 @@ def d9_rpe_pair(model: PiGnnGritV10, cache: GraphTopologyCache, *, eval_batch: i
             corr.append(float("nan"))
         else:
             corr.append(float(np.corrcoef(a, b)[0, 1]))
-    spectral = spectral_energy_diagnostics(ybus_np)
+    variant = getattr(cache, "rpe_variant", None)
+    alpha = float(getattr(cache, "rpe_alpha", 0.5))
+    spectral = spectral_energy_diagnostics(ybus_np, variant=variant, alpha=alpha)
     pre_stats = channel_stats_report(rpe_indep, tuple(names))
     _pred, extras = model.forward_batch(
         x0=x0[:1],
@@ -915,6 +917,77 @@ def d11_residual_distribution(model: PiGnnGritV10, cache: GraphTopologyCache, *,
 
 
 @torch.no_grad()
+def _per_bus_mean_unknown_baseline(
+    train_cache: GraphTopologyCache,
+    eval_cache: GraphTopologyCache,
+    *,
+    eval_batch: int,
+) -> dict[str, Any]:
+    """Fit per-bus mean of **unknown** target slots on train; evaluate on eval (same topo).
+
+    Known slots stay at x0 (protocol matches model decode). Prefer dominant shared topology.
+    """
+    from piggn_grit_v10.diag_physics_grads import known_mask, unknown_mask
+
+    net = train_cache.split.network_index.cpu().numpy()
+    counts: dict[int, int] = {}
+    for i in range(train_cache.split.count):
+        counts[int(net[i])] = counts.get(int(net[i]), 0) + 1
+    if not counts:
+        return {"skipped": True, "reason": "empty train"}
+    nid = max(counts, key=counts.get)
+    tr_idx = np.asarray(
+        [i for i in range(train_cache.split.count) if int(net[i]) == nid], dtype=np.int64
+    )
+    enet = eval_cache.split.network_index.cpu().numpy()
+    ev_idx = np.asarray(
+        [i for i in range(eval_cache.split.count) if int(enet[i]) == nid], dtype=np.int64
+    )
+    if tr_idx.size == 0:
+        return {"skipped": True, "reason": "no train on dominant topo"}
+    if ev_idx.size == 0:
+        return {"skipped": True, "reason": "dominant train topo absent from eval"}
+
+    static, _x0, tgt = train_cache.batch_tensors(tr_idx)
+    types = static.types
+    u_mask = unknown_mask(types)
+    k_mask = known_mask(types)
+    # Per-bus mean of train targets on unknown slots only.
+    mean_tgt = tgt.mean(dim=0)
+    mean_unk = mean_tgt.clone()
+    # Known slots ignored at fit time; will be overwritten by eval x0.
+
+    scen_pbl: list[float] = []
+    scen_state: list[float] = []
+    for start in range(0, int(ev_idx.size), max(1, int(eval_batch))):
+        chunk = ev_idx[start : start + int(eval_batch)]
+        estatic, ex0, etgt = eval_cache.batch_tensors(chunk)
+        pred = ex0.clone()
+        mu = mean_unk.to(device=ex0.device, dtype=ex0.dtype)
+        # Broadcast mean unknown targets; keep known slots at x0.
+        pred = pred.clone()
+        for b in range(int(ex0.shape[0])):
+            pred[b][u_mask] = mu[u_mask]
+            pred[b][k_mask] = ex0[b][k_mask]
+        per = pbl_per_bus(nodal_power_residual(pred, estatic.ybus))
+        scen_pbl.extend(per.mean(dim=-1).tolist())
+        # Supervised unknown MAE proxy (unscaled abs).
+        scen_state.append(float((pred - etgt)[0:1][:, u_mask].abs().mean()))
+    return {
+        "skipped": False,
+        "definition": (
+            "pred[unknown] = mean_train(target[unknown]) on dominant topo; "
+            "pred[known] = x0[known]; evaluate PBL on eval same topo"
+        ),
+        "network_id": int(nid),
+        "n_train": int(tr_idx.size),
+        "n_eval": int(ev_idx.size),
+        "pbl_mean": float(np.mean(scen_pbl)) if scen_pbl else float("nan"),
+        "unknown_mae_proxy_first_batch": float(np.mean(scen_state)) if scen_state else float("nan"),
+    }
+
+
+@torch.no_grad()
 def d12_baselines(
     model: PiGnnGritV10,
     train_cache: GraphTopologyCache,
@@ -922,13 +995,17 @@ def d12_baselines(
     *,
     eval_batch: int,
 ) -> dict[str, Any]:
-    """x0, per-bus mean, mean-correction; train-fit only."""
+    """x0, per-bus mean unknowns, mean-correction, linear; train-fit only, eval on eval_cache."""
     from piggn_grit_v10.diag_extended import mean_correction_baseline
     from piggn_grit_v10.diagnostics_task11 import evaluate_pred_pbl_by_type, evaluate_state_pbl
 
     model.eval()
     x0_pbl = evaluate_state_pbl(eval_cache, which="x0", eval_batch=eval_batch)
-    # Per-bus mean of train targets, evaluated as constant prediction on eval (same topo when possible).
+    # Preferred non-learned baseline: per-bus mean of unknown targets on train.
+    per_bus_mean = _per_bus_mean_unknown_baseline(
+        train_cache, eval_cache, eval_batch=eval_batch
+    )
+    # Mean (target-x0) correction — distinct from constant mean-target.
     mean_corr = mean_correction_baseline(train_cache, eval_cache, eval_batch=eval_batch)
     # Fixed-topo linear regression baseline (train-fit unknowns → target) on dominant train topo.
     lin = _linear_topo_baseline(train_cache, eval_cache)
@@ -936,6 +1013,7 @@ def d12_baselines(
     return {
         "x0_pbl": x0_pbl,
         "pred_pbl": pred["overall"],
+        "per_bus_mean_unknown": per_bus_mean,
         "mean_correction": mean_corr,
         "linear_topo": lin,
     }
@@ -1538,6 +1616,15 @@ def format_periodic_diagnostics_report(report: dict[str, Any]) -> str:
             lines.append(f"  [{split}]")
             lines.append(f"    model pred PBL: {_pbl_brief(s.get('pred_pbl'))}")
             lines.append(f"    x0 PBL:         {_pbl_brief(s.get('x0_pbl'))}")
+            pbm = s.get("per_bus_mean_unknown") or {}
+            if pbm.get("skipped"):
+                lines.append(f"    per_bus_mean_unknown: skipped ({pbm.get('reason')})")
+            else:
+                lines.append(
+                    f"    per_bus_mean_unknown: pbl_mean={_fmt(pbm.get('pbl_mean'))}  "
+                    f"n_train={pbm.get('n_train')} n_eval={pbm.get('n_eval')}  "
+                    f"net={pbm.get('network_id')}"
+                )
             mc = s.get("mean_correction") or {}
             if mc.get("skipped"):
                 lines.append(f"    mean_correction: skipped ({mc.get('reason')})")
@@ -1559,10 +1646,6 @@ def format_periodic_diagnostics_report(report: dict[str, Any]) -> str:
                     f"pbl_max={_fmt(lin.get('pbl_max'))}  L_phys={_fmt(lin.get('L_phys_mse'))}  "
                     f"n_train={lin.get('n_train')} n_eval={lin.get('n_eval')}"
                 )
-            lines.append(
-                "    NOT COMPUTED: per-bus mean solution (distinct from mean correction); "
-                "per-variable MAE/RMSE for each baseline"
-            )
 
     # ---- D13 ----
     lines.append(_section("(D13) Component-wise oracle residual analysis"))

@@ -101,11 +101,13 @@ def eval_batch_pbl(
     spectral_rpe: torch.Tensor | None = None,
     eval_batch: int = 64,
     lambda_physics: float = 1.0,
+    scales: dict[str, float] | None = None,
 ) -> dict[str, float]:
     """Mean / max / p95 PBL on ``indices``; optional RPE override (ablation).
 
-    ``state_mse`` is supervised L_sup only. ``total_loss`` is the training objective
-    stand-in ``L_sup + λ L_phys`` (not a synonym for state_mse).
+    ``state_mse`` is supervised L_sup only (same ``supervised_loss`` + scales as
+    training). ``total_loss`` is the training objective stand-in
+    ``L_sup + λ L_phys`` (not a synonym for state_mse).
     """
     from piggn_grit_v10.losses import power_physics_loss, supervised_loss
 
@@ -137,7 +139,10 @@ def eval_batch_pbl(
             scenario_means.extend(per_bus.mean(dim=-1).tolist())
             bus_chunks.append(per_bus.reshape(-1).cpu().numpy())
             w = int(chunk.size)
-            state_acc += float(supervised_loss(pred, target, static.types).detach()) * w
+            state_acc += (
+                float(supervised_loss(pred, target, static.types, scales=scales).detach())
+                * w
+            )
             phys_acc += float(power_physics_loss(pred, static.ybus).detach()) * w
     model.train()
     flat = np.concatenate(bus_chunks) if bus_chunks else np.array([], dtype=np.float64)
@@ -194,8 +199,32 @@ def _apply_zero(rpe: torch.Tensor, channels: list[int]) -> torch.Tensor:
     return out
 
 
+def _apply_permute_spatial(rpe: torch.Tensor, channels: list[int], *, seed: int = 0) -> torch.Tensor:
+    """Shuffle pair indices within selected channels (destroys electrical geometry)."""
+    out = rpe.clone()
+    n0, n1 = int(out.shape[0]), int(out.shape[1])
+    flat_n = n0 * n1
+    rng = np.random.default_rng(int(seed))
+    perm = rng.permutation(flat_n)
+    for ch in channels:
+        plane = out[..., ch].reshape(flat_n)
+        out[..., ch] = plane[perm].reshape(n0, n1)
+    return out
+
+
+def _apply_alpha_scale(rpe: torch.Tensor, channels: list[int], alpha: float) -> torch.Tensor:
+    """Scale selected channels by ``alpha`` (1=identity; 0=zero; mean-center then scale)."""
+    out = rpe.clone()
+    a = float(alpha)
+    for ch in channels:
+        plane = out[..., ch]
+        mu = plane.mean()
+        out[..., ch] = mu + a * (plane - mu)
+    return out
+
+
 def _joint_group_specs(names: tuple[str, ...]) -> list[tuple[str, list[int]]]:
-    """Named channel groups for joint mean-replacement."""
+    """Named channel groups for joint mean-replacement / permute / α-scale."""
 
     def idxs(pred: Callable[[str], bool]) -> list[int]:
         return [i for i, n in enumerate(names) if pred(n)]
@@ -208,7 +237,30 @@ def _joint_group_specs(names: tuple[str, ...]) -> list[tuple[str, list[int]]]:
     )
     if vi:
         groups.append(("VI_both", vi))
+    ii = idxs(lambda n: n.startswith("RII") or "ZHZ" in n)
+    if ii:
+        groups.append(("II_both", ii))
+    vv = idxs(lambda n: n.startswith("RVV") or "ZZH" in n)
+    if vv:
+        groups.append(("VV_both", vv))
     real_g = idxs(
+        lambda n: n.endswith("_Re")
+        and (
+            "ZHZ" in n
+            or "ZZH" in n
+            or n.startswith("RII")
+            or n.startswith("RVV")
+            or n in ("Z_Re",)
+            or n.startswith("Z_dom")
+            or n.startswith("Z_rem")
+        )
+    )
+    if real_g:
+        groups.append(("all_Re", real_g))
+    imag_g = idxs(lambda n: n.endswith("_Im"))
+    if imag_g:
+        groups.append(("all_Im", imag_g))
+    real_gram = idxs(
         lambda n: n.endswith("_Re")
         and (
             "ZHZ" in n
@@ -217,14 +269,48 @@ def _joint_group_specs(names: tuple[str, ...]) -> list[tuple[str, list[int]]]:
             or n.startswith("RVV")
         )
     )
-    if real_g:
-        groups.append(("real_Gram", real_g))
+    if real_gram:
+        groups.append(("real_Gram", real_gram))
     all_g = idxs(
         lambda n: ("ZHZ" in n or "ZZH" in n or n.startswith("RII") or n.startswith("RVV"))
     )
     if all_g:
         groups.append(("all_Gram", all_g))
+    all_ch = list(range(len(names)))
+    if all_ch:
+        groups.append(("all_channels", all_ch))
     return groups
+
+
+def _delta_row(
+    name: str,
+    metrics: dict[str, float],
+    baseline: dict[str, float],
+    *,
+    kind: str,
+    channel: int | None = None,
+    channels: list[str] | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "name": name,
+        "kind": kind,
+        "delta_pbl_mean": metrics["pbl_mean"] - baseline["pbl_mean"],
+        "delta_state_mse": metrics["state_mse"] - baseline["state_mse"],
+        "delta_L_phys_mse": metrics["L_phys_mse"] - baseline["L_phys_mse"],
+        "delta_total_loss": metrics["total_loss"] - baseline["total_loss"],
+        "pbl_mean": metrics["pbl_mean"],
+        "state_mse": metrics["state_mse"],
+        "L_phys_mse": metrics["L_phys_mse"],
+        "total_loss": metrics["total_loss"],
+    }
+    if channel is not None:
+        row["channel"] = int(channel)
+    if channels is not None:
+        row["channels"] = channels
+    if extra:
+        row.update(extra)
+    return row
 
 
 def collect_rpe_mean_replacement_ablation(
@@ -234,6 +320,7 @@ def collect_rpe_mean_replacement_ablation(
     *,
     eval_batch: int = 64,
     lambda_physics: float = 1.0,
+    scales: dict[str, float] | None = None,
 ) -> tuple[dict[str, float], list[dict[str, float]], list[dict[str, float]]]:
     """Mean-replace each channel and joint groups; compare to full-RPE baseline.
 
@@ -275,7 +362,12 @@ def collect_rpe_mean_replacement_ablation(
         )
     names = _feature_names_for_cache(cache, n_ch)
     baseline = eval_batch_pbl(
-        model, cache, idx, eval_batch=eval_batch, lambda_physics=lambda_physics
+        model,
+        cache,
+        idx,
+        eval_batch=eval_batch,
+        lambda_physics=lambda_physics,
+        scales=scales,
     )
 
     # First-linear contribution RMS ≈ ||W[:,c]|| * RMS(RPE_c)
@@ -293,30 +385,27 @@ def collect_rpe_mean_replacement_ablation(
             spectral_rpe=rpe_ablated,
             eval_batch=eval_batch,
             lambda_physics=lambda_physics,
+            scales=scales,
         )
         w_l2 = float(weight_rows.get(name, float("nan")))
         rows.append(
-            {
-                "name": name,
-                "channel": int(channel),
-                "kind": "per_channel",
-                "delta_pbl_mean": metrics["pbl_mean"] - baseline["pbl_mean"],
-                "delta_state_mse": metrics["state_mse"] - baseline["state_mse"],
-                "delta_L_phys_mse": metrics["L_phys_mse"] - baseline["L_phys_mse"],
-                "delta_total_loss": metrics["total_loss"] - baseline["total_loss"],
-                "channel_mean": stats["mean"],
-                "channel_std": stats["std"],
-                "channel_rms": stats["rms"],
-                "channel_l2": stats["l2"],
-                "weight_l2": w_l2,
-                "first_linear_rms_contrib": w_l2 * stats["rms"]
-                if np.isfinite(w_l2)
-                else float("nan"),
-                "pbl_mean": metrics["pbl_mean"],
-                "state_mse": metrics["state_mse"],
-                "L_phys_mse": metrics["L_phys_mse"],
-                "total_loss": metrics["total_loss"],
-            }
+            _delta_row(
+                name,
+                metrics,
+                baseline,
+                kind="per_channel",
+                channel=channel,
+                extra={
+                    "channel_mean": stats["mean"],
+                    "channel_std": stats["std"],
+                    "channel_rms": stats["rms"],
+                    "channel_l2": stats["l2"],
+                    "weight_l2": w_l2,
+                    "first_linear_rms_contrib": w_l2 * stats["rms"]
+                    if np.isfinite(w_l2)
+                    else float("nan"),
+                },
+            )
         )
 
     joint_rows: list[dict[str, float]] = []
@@ -329,23 +418,123 @@ def collect_rpe_mean_replacement_ablation(
             spectral_rpe=rpe_ablated,
             eval_batch=eval_batch,
             lambda_physics=lambda_physics,
+            scales=scales,
         )
         joint_rows.append(
-            {
-                "name": gname,
-                "channels": [names[c] for c in chans],
-                "kind": "joint",
-                "delta_pbl_mean": metrics["pbl_mean"] - baseline["pbl_mean"],
-                "delta_state_mse": metrics["state_mse"] - baseline["state_mse"],
-                "delta_L_phys_mse": metrics["L_phys_mse"] - baseline["L_phys_mse"],
-                "delta_total_loss": metrics["total_loss"] - baseline["total_loss"],
-                "pbl_mean": metrics["pbl_mean"],
-                "state_mse": metrics["state_mse"],
-                "L_phys_mse": metrics["L_phys_mse"],
-                "total_loss": metrics["total_loss"],
-            }
+            _delta_row(
+                gname,
+                metrics,
+                baseline,
+                kind="joint_mean_replace",
+                channels=[names[c] for c in chans],
+            )
         )
     return baseline, rows, joint_rows
+
+
+def collect_rpe_permutation_ablation(
+    model: PiGnnGritV10,
+    cache: GraphTopologyCache,
+    indices: np.ndarray,
+    *,
+    eval_batch: int = 64,
+    lambda_physics: float = 1.0,
+    scales: dict[str, float] | None = None,
+    seed: int = 0,
+) -> tuple[dict[str, float], list[dict[str, Any]]]:
+    """Spatially permute channel groups (and all-channels) — geometry destroyed."""
+    idx = np.asarray(indices, dtype=np.int64)
+    if idx.size == 0:
+        return _empty_metrics(lambda_physics), []
+    nids = cache.split.network_index[idx].cpu().numpy()
+    if not np.all(nids == nids[0]):
+        raise ValueError("collect_rpe_permutation_ablation requires a single topology")
+    static, _x0, _tgt = cache.batch_tensors(idx[:1])
+    n_ch = int(static.spectral_rpe.shape[-1])
+    names = _feature_names_for_cache(cache, n_ch)
+    baseline = eval_batch_pbl(
+        model,
+        cache,
+        idx,
+        eval_batch=eval_batch,
+        lambda_physics=lambda_physics,
+        scales=scales,
+    )
+    rows: list[dict[str, Any]] = []
+    for gname, chans in _joint_group_specs(names):
+        rpe_ablated = _apply_permute_spatial(static.spectral_rpe, chans, seed=seed)
+        metrics = eval_batch_pbl(
+            model,
+            cache,
+            idx,
+            spectral_rpe=rpe_ablated,
+            eval_batch=eval_batch,
+            lambda_physics=lambda_physics,
+            scales=scales,
+        )
+        rows.append(
+            _delta_row(
+                gname,
+                metrics,
+                baseline,
+                kind="permute",
+                channels=[names[c] for c in chans],
+                extra={"seed": int(seed)},
+            )
+        )
+    return baseline, rows
+
+
+def collect_rpe_alpha_scale_ablation(
+    model: PiGnnGritV10,
+    cache: GraphTopologyCache,
+    indices: np.ndarray,
+    *,
+    alphas: tuple[float, ...] = (0.0, 0.5, 2.0),
+    eval_batch: int = 64,
+    lambda_physics: float = 1.0,
+    scales: dict[str, float] | None = None,
+) -> tuple[dict[str, float], list[dict[str, Any]]]:
+    """Mean-center then scale all channels by α (α=0 ≈ mean-replace all)."""
+    idx = np.asarray(indices, dtype=np.int64)
+    if idx.size == 0:
+        return _empty_metrics(lambda_physics), []
+    nids = cache.split.network_index[idx].cpu().numpy()
+    if not np.all(nids == nids[0]):
+        raise ValueError("collect_rpe_alpha_scale_ablation requires a single topology")
+    static, _x0, _tgt = cache.batch_tensors(idx[:1])
+    n_ch = int(static.spectral_rpe.shape[-1])
+    chans = list(range(n_ch))
+    baseline = eval_batch_pbl(
+        model,
+        cache,
+        idx,
+        eval_batch=eval_batch,
+        lambda_physics=lambda_physics,
+        scales=scales,
+    )
+    rows: list[dict[str, Any]] = []
+    for a in alphas:
+        rpe_ablated = _apply_alpha_scale(static.spectral_rpe, chans, float(a))
+        metrics = eval_batch_pbl(
+            model,
+            cache,
+            idx,
+            spectral_rpe=rpe_ablated,
+            eval_batch=eval_batch,
+            lambda_physics=lambda_physics,
+            scales=scales,
+        )
+        rows.append(
+            _delta_row(
+                f"alpha_{a:g}",
+                metrics,
+                baseline,
+                kind="alpha_scale",
+                extra={"alpha": float(a)},
+            )
+        )
+    return baseline, rows
 
 
 def collect_rpe_channel_ablation(
@@ -355,6 +544,7 @@ def collect_rpe_channel_ablation(
     *,
     eval_batch: int = 64,
     lambda_physics: float = 1.0,
+    scales: dict[str, float] | None = None,
 ) -> tuple[dict[str, float], list[dict[str, float]]]:
     """Zero each spectral RPE channel one-by-one (scale-confounded; secondary)."""
     idx = np.asarray(indices, dtype=np.int64)
@@ -391,7 +581,12 @@ def collect_rpe_channel_ablation(
         )
     names = _feature_names_for_cache(cache, n_ch)
     baseline = eval_batch_pbl(
-        model, cache, idx, eval_batch=eval_batch, lambda_physics=lambda_physics
+        model,
+        cache,
+        idx,
+        eval_batch=eval_batch,
+        lambda_physics=lambda_physics,
+        scales=scales,
     )
     rows: list[dict[str, float]] = []
     for channel, name in enumerate(names):
@@ -405,21 +600,17 @@ def collect_rpe_channel_ablation(
             spectral_rpe=rpe_ablated,
             eval_batch=eval_batch,
             lambda_physics=lambda_physics,
+            scales=scales,
         )
         rows.append(
-            {
-                "name": name,
-                "channel": int(channel),
-                "delta_pbl_mean": metrics["pbl_mean"] - baseline["pbl_mean"],
-                "delta_state_mse": metrics["state_mse"] - baseline["state_mse"],
-                "delta_L_phys_mse": metrics["L_phys_mse"] - baseline["L_phys_mse"],
-                "delta_total_loss": metrics["total_loss"] - baseline["total_loss"],
-                "channel_l2": channel_l2,
-                "pbl_mean": metrics["pbl_mean"],
-                "state_mse": metrics["state_mse"],
-                "L_phys_mse": metrics["L_phys_mse"],
-                "total_loss": metrics["total_loss"],
-            }
+            _delta_row(
+                name,
+                metrics,
+                baseline,
+                kind="zero",
+                channel=channel,
+                extra={"channel_l2": channel_l2},
+            )
         )
     return baseline, rows
 
@@ -532,17 +723,47 @@ def run_checkpoint_edge_feature_ablation(
     sample_count: int = ABLATION_SAMPLE_COUNT,
     eval_batch: int = 64,
     lambda_physics: float = 1.0,
+    scales: dict[str, float] | None = None,
+    include_permute: bool = True,
+    include_alpha: bool = True,
 ) -> str:
     """Mean-replace every spectral RPE channel (+ joint groups); print on checkpoint epochs.
 
-    Primary Colab log for every ``CHECKPOINT_EVERY`` (=3) epoch.
+    Primary Colab log for every ``CHECKPOINT_EVERY`` (=3) epoch. Also runs grouped
+    spatial-permutation and α-scale probes (same unified supervised scales).
     """
     net_id = dominant_network_id(cache)
     indices = debug_sample_index(cache, network_id=net_id, count=sample_count)
     weight_rows = pair_encoder_input_weight_norms(model, cache=cache)
     baseline, ablation_rows, joint_rows = collect_rpe_mean_replacement_ablation(
-        model, cache, indices, eval_batch=eval_batch, lambda_physics=lambda_physics
+        model,
+        cache,
+        indices,
+        eval_batch=eval_batch,
+        lambda_physics=lambda_physics,
+        scales=scales,
     )
+    permute_rows: list[dict[str, Any]] = []
+    alpha_rows: list[dict[str, Any]] = []
+    if include_permute and indices.size:
+        _b, permute_rows = collect_rpe_permutation_ablation(
+            model,
+            cache,
+            indices,
+            eval_batch=eval_batch,
+            lambda_physics=lambda_physics,
+            scales=scales,
+            seed=int(epoch or 0),
+        )
+    if include_alpha and indices.size:
+        _b, alpha_rows = collect_rpe_alpha_scale_ablation(
+            model,
+            cache,
+            indices,
+            eval_batch=eval_batch,
+            lambda_physics=lambda_physics,
+            scales=scales,
+        )
     n_channels = len(ablation_rows)
     feature_names = [row["name"] for row in ablation_rows]
     header = "=== Edge/RPE MEAN-REPLACEMENT ablation (per-channel + joint groups)"
@@ -554,7 +775,24 @@ def run_checkpoint_edge_feature_ablation(
     body = format_mean_replacement_diagnostics(
         weight_rows, baseline, ablation_rows, joint_rows
     )
+    extra_lines: list[str] = []
+    if permute_rows:
+        extra_lines.append("Spatial PERMUTATION ablation (grouped; geometry destroyed):")
+        for row in sorted(permute_rows, key=lambda item: item["delta_pbl_mean"], reverse=True):
+            extra_lines.append(
+                f"  {row['name']:16s} ΔPBL {row['delta_pbl_mean']:+.4g}  "
+                f"Δloss {row['delta_total_loss']:+.4g}"
+            )
+    if alpha_rows:
+        extra_lines.append("α-SCALE ablation (mean-center then ×α on all channels):")
+        for row in alpha_rows:
+            extra_lines.append(
+                f"  {row['name']:16s} ΔPBL {row['delta_pbl_mean']:+.4g}  "
+                f"Δloss {row['delta_total_loss']:+.4g}"
+            )
     text = header + "\n" + body
+    if extra_lines:
+        text = text + "\n" + "\n".join(extra_lines)
     if seed_dir is None:
         print(text, flush=True)
     else:
@@ -579,6 +817,9 @@ def run_checkpoint_edge_feature_ablation(
                     "baseline": baseline,
                     "rows": ablation_rows,
                     "joint_rows": joint_rows,
+                    "permute_rows": permute_rows,
+                    "alpha_rows": alpha_rows,
+                    "scales": scales,
                 },
             )
             _append_seed_metrics(
@@ -593,6 +834,12 @@ def run_checkpoint_edge_feature_ablation(
                     },
                     "delta_pbl_by_joint": {
                         row["name"]: row["delta_pbl_mean"] for row in joint_rows
+                    },
+                    "delta_pbl_by_permute": {
+                        row["name"]: row["delta_pbl_mean"] for row in permute_rows
+                    },
+                    "delta_pbl_by_alpha": {
+                        row["name"]: row["delta_pbl_mean"] for row in alpha_rows
                     },
                 },
             )

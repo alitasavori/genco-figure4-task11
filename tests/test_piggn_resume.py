@@ -13,16 +13,25 @@ sys.path.insert(0, str(ROOT))
 from piggn_grit_v10.model import PiGnnGritConfig, PiGnnGritV10  # noqa: E402
 from piggn_grit_v10.train_pfdelta_task11 import (  # noqa: E402
     LEGACY_OUT_DIR,
+    _save_checkpoint,
     _try_resume,
     candidate_resume_dirs,
     default_out_dir,
     iter_resume_checkpoints,
+    parse_fraction_from_out_dir,
     resolve_resume_checkpoint,
 )
 
 
-def test_candidate_resume_dirs_prefer_current_then_legacy(tmp_path, monkeypatch):
+def test_parse_fraction_from_out_dir():
+    assert parse_fraction_from_out_dir("piggn_grit_v11_case57_rpe_sqrtgram_f0p3") == 0.3
+    assert parse_fraction_from_out_dir("piggn_grit_v12_case57_rpe_sigma_mhalf_f1") == 1.0
+    assert parse_fraction_from_out_dir("piggn_grit_v10_case57_pfdelta") is None
+
+
+def test_candidate_resume_dirs_same_fraction_only_by_default(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("ALLOW_CROSS_FRACTION_RESUME", raising=False)
     results = tmp_path / "results"
     legacy = results / "piggn_grit_v10_case57_pfdelta"
     f0p1 = results / "piggn_grit_v10_case57_pfdelta_f0p1"
@@ -32,12 +41,28 @@ def test_candidate_resume_dirs_prefer_current_then_legacy(tmp_path, monkeypatch)
 
     dirs = candidate_resume_dirs(f0p5, 0.5, variant="a2")
     assert dirs[0] == f0p5 or dirs[0].resolve() == f0p5.resolve()
+    assert not any(p.name.endswith("_f0p1") for p in dirs)
+    assert not any(p.name == LEGACY_OUT_DIR.name for p in dirs)
+
+
+def test_candidate_resume_dirs_cross_fraction_when_allowed(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ALLOW_CROSS_FRACTION_RESUME", "1")
+    results = tmp_path / "results"
+    legacy = results / "piggn_grit_v10_case57_pfdelta"
+    f0p1 = results / "piggn_grit_v10_case57_pfdelta_f0p1"
+    f0p5 = results / "piggn_grit_v10_case57_pfdelta_f0p5"
+    for d in (legacy, f0p1, f0p5):
+        d.mkdir(parents=True)
+
+    dirs = candidate_resume_dirs(f0p5, 0.5, variant="a2")
     assert any(p.name == LEGACY_OUT_DIR.name for p in dirs)
     assert any(p.name.endswith("_f0p1") for p in dirs)
 
 
-def test_resolve_resume_falls_back_to_legacy(tmp_path, monkeypatch):
+def test_resolve_resume_falls_back_to_legacy_when_allowed(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ALLOW_CROSS_FRACTION_RESUME", "1")
     results = tmp_path / "results"
     legacy = results / "piggn_grit_v10_case57_pfdelta"
     f0p5 = results / "piggn_grit_v10_case57_pfdelta_f0p5"
@@ -58,8 +83,9 @@ def test_resolve_resume_falls_back_to_legacy(tmp_path, monkeypatch):
     )
 
 
-def test_iter_resume_lists_all_fraction_siblings(tmp_path, monkeypatch):
+def test_iter_resume_blocks_cross_fraction_by_default(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("ALLOW_CROSS_FRACTION_RESUME", raising=False)
     results = tmp_path / "results"
     f0p1 = results / "piggn_grit_v10_case57_pfdelta_f0p1"
     f0p5 = results / "piggn_grit_v10_case57_pfdelta_f0p5"
@@ -70,12 +96,13 @@ def test_iter_resume_lists_all_fraction_siblings(tmp_path, monkeypatch):
         (sd / "last.pt").write_bytes(b"x")
 
     found, _ = iter_resume_checkpoints(f0p5, fraction=0.5, seed=0, variant="a2")
-    assert len(found) >= 3
+    assert len(found) == 1
     assert found[0].parent.parent.name.endswith("_f0p5")
 
 
 def test_try_resume_continues_from_legacy_epoch(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ALLOW_CROSS_FRACTION_RESUME", "1")
     results = tmp_path / "results"
     legacy = results / "piggn_grit_v10_case57_pfdelta"
     out = results / "piggn_grit_v10_case57_pfdelta_f0p5"
@@ -99,10 +126,9 @@ def test_try_resume_continues_from_legacy_epoch(tmp_path, monkeypatch):
         legacy_seed / "last.pt",
     )
 
-    # Fresh model/opt as train_one_seed would construct.
     model2 = PiGnnGritV10(cfg)
     opt2 = torch.optim.AdamW(model2.parameters(), lr=1e-3)
-    start, hist = _try_resume(
+    start, hist, ckpt_scales = _try_resume(
         seed_dir=seed_dir,
         out_dir=out,
         fraction=0.5,
@@ -116,13 +142,14 @@ def test_try_resume_continues_from_legacy_epoch(tmp_path, monkeypatch):
     )
     assert start == 25
     assert hist == []
-    # Weights should match the saved checkpoint.
+    assert ckpt_scales is None
     for a, b in zip(model.state_dict().values(), model2.state_dict().values()):
         assert torch.allclose(a, b)
 
 
 def test_try_resume_prefers_higher_epoch_among_candidates(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ALLOW_CROSS_FRACTION_RESUME", "1")
     results = tmp_path / "results"
     out = default_out_dir(0.5, variant="a2")
     legacy = LEGACY_OUT_DIR
@@ -133,7 +160,6 @@ def test_try_resume_prefers_higher_epoch_among_candidates(tmp_path, monkeypatch)
 
     cfg = PiGnnGritConfig()
     model_hi = PiGnnGritV10(cfg)
-    # Perturb so we can tell which weights were loaded.
     with torch.no_grad():
         for p in model_hi.parameters():
             p.add_(0.5)
@@ -165,7 +191,7 @@ def test_try_resume_prefers_higher_epoch_among_candidates(tmp_path, monkeypatch)
 
     model = PiGnnGritV10(cfg)
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
-    start, _ = _try_resume(
+    start, _, _ = _try_resume(
         seed_dir=out_seed,
         out_dir=out,
         fraction=0.5,
@@ -189,7 +215,7 @@ def test_try_resume_loud_cold_start_when_missing(tmp_path, monkeypatch, capsys):
     seed_dir.mkdir(parents=True)
     model = PiGnnGritV10()
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
-    start, _ = _try_resume(
+    start, _, ckpt_scales = _try_resume(
         seed_dir=seed_dir,
         out_dir=out,
         fraction=0.5,
@@ -202,6 +228,7 @@ def test_try_resume_loud_cold_start_when_missing(tmp_path, monkeypatch, capsys):
         rpe_variant="a4",
     )
     assert start == 1
+    assert ckpt_scales is None
     captured = capsys.readouterr().out
     assert "resume: no last.pt" in captured
     assert "starting epoch 1" in captured
@@ -236,7 +263,7 @@ def test_a4_rejects_wrong_variant_checkpoint(tmp_path, monkeypatch):
     cfg_a4 = PiGnnGritConfig(rpe_dim=6)
     model = PiGnnGritV10(cfg_a4)
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
-    start, _ = _try_resume(
+    start, _, _ = _try_resume(
         seed_dir=seed_dir,
         out_dir=out,
         fraction=0.5,
@@ -250,3 +277,94 @@ def test_a4_rejects_wrong_variant_checkpoint(tmp_path, monkeypatch):
     )
     assert start == 1
     configure_rpe("a4")
+
+
+def test_checkpoint_persists_and_restores_scales(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("ALLOW_CROSS_FRACTION_RESUME", raising=False)
+    out = default_out_dir(0.3, variant="a4")
+    seed_dir = out / "seed_0"
+    seed_dir.mkdir(parents=True)
+
+    from piggn_grit_v10.rpe import configure_rpe
+
+    configure_rpe("a4")
+    cfg = PiGnnGritConfig(rpe_dim=6)
+    model = PiGnnGritV10(cfg)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    scales = {"P": 2.5, "Q": 1.5, "V": 0.02, "theta": 0.05}
+    _save_checkpoint(
+        path=seed_dir / "last.pt",
+        model=model,
+        cfg=cfg,
+        seed=0,
+        epoch=9,
+        epochs=100,
+        rpe_norm=None,
+        optimizer=opt,
+        rpe_variant="a4",
+        supervised_scales=scales,
+        data_fraction=0.3,
+    )
+
+    model2 = PiGnnGritV10(cfg)
+    opt2 = torch.optim.AdamW(model2.parameters(), lr=1e-3)
+    start, _, ckpt_scales = _try_resume(
+        seed_dir=seed_dir,
+        out_dir=out,
+        fraction=0.3,
+        seed=0,
+        model=model2,
+        opt=opt2,
+        device=torch.device("cpu"),
+        epochs=100,
+        allow_resume=True,
+        rpe_variant="a4",
+    )
+    assert start == 10
+    assert ckpt_scales == scales
+
+
+def test_cross_fraction_ckpt_payload_blocked(tmp_path, monkeypatch):
+    """Same out-dir tag but ckpt payload data_fraction mismatch is refused."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("ALLOW_CROSS_FRACTION_RESUME", raising=False)
+    out = default_out_dir(1.0, variant="a4")
+    seed_dir = out / "seed_0"
+    seed_dir.mkdir(parents=True)
+
+    from piggn_grit_v10.rpe import configure_rpe
+
+    configure_rpe("a4")
+    cfg = PiGnnGritConfig(rpe_dim=6)
+    model = PiGnnGritV10(cfg)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    _save_checkpoint(
+        path=seed_dir / "last.pt",
+        model=model,
+        cfg=cfg,
+        seed=0,
+        epoch=5,
+        epochs=100,
+        rpe_norm=None,
+        optimizer=opt,
+        rpe_variant="a4",
+        supervised_scales={"P": 1.0, "Q": 1.0, "V": 0.01, "theta": 0.1},
+        data_fraction=0.3,  # mismatched vs run fraction 1.0
+    )
+    model2 = PiGnnGritV10(cfg)
+    opt2 = torch.optim.AdamW(model2.parameters(), lr=1e-3)
+    start, _, scales = _try_resume(
+        seed_dir=seed_dir,
+        out_dir=out,
+        fraction=1.0,
+        seed=0,
+        model=model2,
+        opt=opt2,
+        device=torch.device("cpu"),
+        epochs=100,
+        allow_resume=True,
+        rpe_variant="a4",
+    )
+    assert start == 1
+    assert scales is None

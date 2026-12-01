@@ -13,6 +13,12 @@ from typing import TYPE_CHECKING, Iterator
 import numpy as np
 import torch
 
+from piggn_grit_v10.edge_features import (
+    EDGE_RAW_DIM_A10,
+    EDGE_RAW_DIM_BASELINE,
+    build_a10_edges,
+    build_baseline_edges,
+)
 from piggn_grit_v10.graph import (
     TYPE_PQ,
     PowerFlowGraph,
@@ -28,7 +34,9 @@ from piggn_grit_v10.rpe import (
     active_rpe_alpha,
     active_rpe_variant,
     compute_spectral_rpe,
+    fit_a6_rpe_norm_stats,
     fit_rpe_norm_stats,
+    normalize_rpe_variant,
     variant_uses_standardization,
 )
 
@@ -43,8 +51,10 @@ DEFAULT_LR = 3e-4
 SPLIT_CACHE_VERSION = "piggn-split-1"
 # Scenario x0/target are RPE-agnostic — shared across A0–A5 (FRESH_START does not wipe these).
 STATES_CACHE_VERSION = "piggn-states-1"
-# Per-topology graph structure (edges/Y/island) is RPE-agnostic.
+# Per-topology graph structure (edges/Y/island) is RPE-agnostic for baseline edges.
 TOPO_STRUCT_CACHE_VERSION = "piggn-topo-struct-1"
+# A10 6-d edge structure (isolated from baseline 2-d cache).
+TOPO_STRUCT_CACHE_VERSION_A10 = "piggn-topo-struct-a10-1"
 # Spectral RPE tensors are keyed by variant (+ alpha when relevant).
 RPE_TENSOR_CACHE_VERSION = "piggn-rpe-tensor-1"
 TEST_CATEGORIES = (
@@ -162,7 +172,11 @@ def _split_states_cache_path(split, tag: str) -> Path:
     return split_cache_dir() / f"states_{tag}_{n}_{key}.pt"
 
 
-def _topo_struct_cache_path(ybus_fp: str, n_bus: int) -> Path:
+def _topo_struct_cache_path(ybus_fp: str, n_bus: int, *, edge_raw_dim: int = 2) -> Path:
+    if int(edge_raw_dim) == EDGE_RAW_DIM_A10:
+        stamp = f"{TOPO_STRUCT_CACHE_VERSION_A10}|{ybus_fp}|n={n_bus}|e6"
+        key = hashlib.sha1(stamp.encode("utf-8")).hexdigest()[:16]
+        return split_cache_dir() / f"topo_a10_{ybus_fp}_{key}.pt"
     stamp = f"{TOPO_STRUCT_CACHE_VERSION}|{ybus_fp}|n={n_bus}"
     key = hashlib.sha1(stamp.encode("utf-8")).hexdigest()[:16]
     return split_cache_dir() / f"topo_{ybus_fp}_{key}.pt"
@@ -258,18 +272,39 @@ def fit_rpe_norm_from_split(
     """Channel-wise RPE stats from distinct topologies in the train union.
 
     Fits μ,s on **training topologies only**; reuse for valid/test.
+    A6 uses island-masked equal-topology weighting (see ``fit_a6_rpe_norm_stats``).
     """
-    variant = rpe_variant if rpe_variant is not None else active_rpe_variant()
+    variant = normalize_rpe_variant(
+        rpe_variant if rpe_variant is not None else active_rpe_variant()
+    )
     alpha = rpe_alpha if rpe_alpha is not None else active_rpe_alpha()
     if not variant_uses_standardization(variant):
         return None
+    # A6: careful topology/pair weighting; exclude cross-island pairs.
+    if variant == "a6":
+        samples: list[tuple[np.ndarray, np.ndarray | None]] = []
+        seen = 0
+        for net in split.networks:
+            if seen >= max_networks:
+                break
+            y = net.ybus.cpu().numpy().astype(np.complex128)
+            types = net.types.cpu().numpy().astype(np.int64)
+            # Raw A5 formula (a6 construction key maps to same tensor).
+            rpe = compute_spectral_rpe(y, variant="a6", alpha=alpha, types=types)
+            island = build_island_mask(y)
+            samples.append((rpe, island))
+            seen += 1
+        if not samples:
+            return None
+        return fit_a6_rpe_norm_stats(samples)
     rpes: list[np.ndarray] = []
     seen = 0
     for net in split.networks:
         if seen >= max_networks:
             break
         y = net.ybus.cpu().numpy().astype(np.complex128)
-        rpes.append(compute_spectral_rpe(y, variant=variant, alpha=alpha))
+        types = net.types.cpu().numpy().astype(np.int64)
+        rpes.append(compute_spectral_rpe(y, variant=variant, alpha=alpha, types=types))
         seen += 1
     if not rpes:
         return None
@@ -300,13 +335,19 @@ class GraphTopologyCache:
         rpe_variant: str | None = None,
         rpe_alpha: float | None = None,
         dtype: torch.dtype = torch.float32,
+        edge_raw_dim: int = EDGE_RAW_DIM_BASELINE,
+        complete_edges: bool = False,
     ) -> None:
         self.split = split
         self.device = device
         self.rpe_norm = rpe_norm
-        self.rpe_variant = rpe_variant if rpe_variant is not None else active_rpe_variant()
+        self.rpe_variant = normalize_rpe_variant(
+            rpe_variant if rpe_variant is not None else active_rpe_variant()
+        )
         self.rpe_alpha = float(rpe_alpha if rpe_alpha is not None else active_rpe_alpha())
         self.dtype = dtype
+        self.complete_edges = bool(complete_edges) or int(edge_raw_dim) == EDGE_RAW_DIM_A10
+        self.edge_raw_dim = EDGE_RAW_DIM_A10 if self.complete_edges else EDGE_RAW_DIM_BASELINE
         self._static: dict[int, _StaticTopology] = {}
         self._x0: torch.Tensor | None = None
         self._target: torch.Tensor | None = None
@@ -314,8 +355,9 @@ class GraphTopologyCache:
         print(
             f"[piggn] preparing scenario tensors for {split.count} cases "
             f"({len(split.networks)} topologies) "
-            f"[rpe_variant={self.rpe_variant} alpha={self.rpe_alpha:g}] "
-            f"(split/state caches shared across RPE variants; only RPE tensors are variant-specific)…",
+            f"[rpe_variant={self.rpe_variant} alpha={self.rpe_alpha:g} "
+            f"edge_raw_dim={self.edge_raw_dim}] "
+            f"(split/state caches shared across RPE variants; only RPE/edge tensors are variant-specific)…",
             flush=True,
         )
         t0 = time.perf_counter()
@@ -396,9 +438,10 @@ class GraphTopologyCache:
         n = int(types_np.shape[0])
         ybus_np = network.ybus.cpu().numpy().astype(np.complex128)
         ybus_fp = _ybus_fingerprint(ybus_np)
+        branches = list(network.branches) if network.branches else []
 
-        # --- topology structure (RPE-agnostic; reused across a0–a5) ---
-        struct_path = _topo_struct_cache_path(ybus_fp, n)
+        # --- topology structure (baseline 2-d or A10 6-d; separate caches) ---
+        struct_path = _topo_struct_cache_path(ybus_fp, n, edge_raw_dim=self.edge_raw_dim)
         if struct_path.is_file():
             struct = _torch_load(struct_path)
             ei = struct["edge_index"].numpy()
@@ -406,28 +449,33 @@ class GraphTopologyCache:
             island = struct["island_mask"].numpy()
             ground = int(struct["ground_index"])
             types_np = struct["types"].numpy().astype(np.int64)
+            if ea.ndim != 2 or ea.shape[-1] != self.edge_raw_dim:
+                struct_path.unlink(missing_ok=True)
+                island = build_island_mask(ybus_np)
+                ground = n
+                if self.complete_edges:
+                    ei, ea, _meta = build_a10_edges(n, branches, ybus_np)
+                else:
+                    ei, ea = build_baseline_edges(n, branches, ybus_np)
+                torch.save(
+                    {
+                        "types": torch.tensor(types_np, dtype=torch.long),
+                        "edge_index": torch.tensor(ei, dtype=torch.long),
+                        "edge_attr": torch.tensor(ea, dtype=torch.float32),
+                        "island_mask": torch.tensor(island, dtype=torch.bool),
+                        "ground_index": ground,
+                        "ybus_fp": ybus_fp,
+                        "edge_raw_dim": int(self.edge_raw_dim),
+                    },
+                    struct_path,
+                )
         else:
             island = build_island_mask(ybus_np)
             ground = n
-            edges: list[tuple[int, int, float, float]] = []
-            if network.branches:
-                for i, j, r, x in network.branches:
-                    g, b = series_admittance(float(r), float(x))
-                    if g == 0.0 and b == 0.0:
-                        continue
-                    edges.append((int(i), int(j), g, b))
-                    edges.append((int(j), int(i), g, b))
-            g_sh, b_sh = shunt_from_ybus_row_sum(ybus_np)
-            for i in range(n):
-                if abs(g_sh[i]) > SHUNT_EPS or abs(b_sh[i]) > SHUNT_EPS:
-                    edges.append((i, ground, float(g_sh[i]), float(b_sh[i])))
-                    edges.append((ground, i, float(g_sh[i]), float(b_sh[i])))
-            if edges:
-                ei = np.array([[e[0] for e in edges], [e[1] for e in edges]], dtype=np.int64)
-                ea = np.array([[e[2], e[3]] for e in edges], dtype=np.float32)
+            if self.complete_edges:
+                ei, ea, _meta = build_a10_edges(n, branches, ybus_np)
             else:
-                ei = np.zeros((2, 0), dtype=np.int64)
-                ea = np.zeros((0, 2), dtype=np.float32)
+                ei, ea = build_baseline_edges(n, branches, ybus_np)
             torch.save(
                 {
                     "types": torch.tensor(types_np, dtype=torch.long),
@@ -436,17 +484,21 @@ class GraphTopologyCache:
                     "island_mask": torch.tensor(island, dtype=torch.bool),
                     "ground_index": ground,
                     "ybus_fp": ybus_fp,
+                    "edge_raw_dim": int(self.edge_raw_dim),
                 },
                 struct_path,
             )
 
-        # --- spectral RPE (variant-specific; cached per a0/a4/a5/…) ---
+        # --- spectral RPE (variant-specific; cached per a0/a4/a5/a9a/…) ---
         rpe_path = _rpe_tensor_cache_path(ybus_fp, self.rpe_variant, self.rpe_alpha)
         if rpe_path.is_file():
             rpe_raw = _torch_load(rpe_path)["rpe"].numpy().astype(np.float64)
         else:
             rpe_raw = compute_spectral_rpe(
-                ybus_np, variant=self.rpe_variant, alpha=self.rpe_alpha
+                ybus_np,
+                variant=self.rpe_variant,
+                alpha=self.rpe_alpha,
+                types=types_np,
             )
             if not np.isfinite(rpe_raw).all():
                 raise RuntimeError("non-finite spectral RPE for a topology")
@@ -473,6 +525,13 @@ class GraphTopologyCache:
             island_mask=torch.tensor(island, dtype=torch.bool, device=self.device),
             ground_index=ground,
         )
+
+    @property
+    def spectral_rpe_dim(self) -> int:
+        if not self._static:
+            return 0
+        first = next(iter(self._static.values()))
+        return int(first.spectral_rpe.shape[-1])
 
     def _states_to_device(self, x0: torch.Tensor, target: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return (

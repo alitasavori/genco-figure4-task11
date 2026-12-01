@@ -1,6 +1,6 @@
-"""Spectral RPE from full Ybus (A0–A5 variants).
+"""Spectral RPE from full Ybus (A0–A5 + A6/A9a/A9b construction keys).
 
-Variants (``rpe_variant``):
+Variants (``rpe_variant`` / RPE construction key):
   A0 — original raw 6-ch Moore–Penrose RPE (Re/Im of Z, Z^H Z, Z Z^H)
   A1 — same 6-ch + channel-wise standardization (train μ,s)
   A2 — spectrally separated (dom+rem) 12-ch + standardization
@@ -12,6 +12,9 @@ Variants (``rpe_variant``):
   A5 — equal-family Σ^{-1/2}: all three use (Σ†)^{1/2}
        R^VI=V (Σ†)^{1/2} U^H; R^II=U (Σ†)^{1/2} U^H; R^VV=V (Σ†)^{1/2} V^H
        aliases: ``sigma_mhalf``, ``sigma_sqrt``. Tag: ``v1.2-sigma-sqrt``.
+  A6 — same A5 Σ^{-1/2} formula + channel-wise standardization (arch variant).
+  A9a — 6 full-Y A5 channels + 6 slack-conditioned reduced-Y channels (12).
+  A9b — slack-conditioned for non-slack pairs + separate slack-related channels.
 
 SVD uses Y = U Σ V^H; Z = V Σ† U^H. Singular values for A2 are sorted
 **increasing** so σ_1 is the smallest retained mode (largest 1/σ in Z).
@@ -19,6 +22,7 @@ Degenerate groups stay with the dominant band. No nonzero retained mode
 is discarded: Z_dom + Z_rem = Z (and same for Z^H Z / Z Z^H) up to tol.
 
 A4/A5 are raw (no channel std) like A0; each has a distinct out_dir stem.
+A6 applies train-topology μ,s (see ``fit_a6_rpe_norm_stats``); A5 path unchanged.
 """
 
 from __future__ import annotations
@@ -75,10 +79,16 @@ RPE_VARIANT_ALIASES: dict[str, str] = {
     "sigma-sqrt": "a5",
     "v1.2-sigma-sqrt": "a5",
     "a5_sigma_mhalf": "a5",
+    # A6 uses A5 construction key for raw tensors; arch layer applies std.
+    "channel_std": "a6",
+    "a6_std": "a6",
+    "slack_rpe": "a9a",
+    "slack_rpe_a": "a9a",
+    "slack_rpe_b": "a9b",
 }
-RPE_VARIANTS = frozenset({"a0", "a1", "a2", "a3", "a4", "a5"})
+RPE_VARIANTS = frozenset({"a0", "a1", "a2", "a3", "a4", "a5", "a6", "a9a", "a9b"})
 # Fresh-start experiment families with distinct out_dir stems (no legacy resume).
-ISOLATED_RPE_VARIANTS = frozenset({"a4", "a5"})
+ISOLATED_RPE_VARIANTS = frozenset({"a4", "a5", "a6", "a9a", "a9b"})
 DEFAULT_RPE_VARIANT = "a4"
 DEFAULT_RPE_ALPHA = 0.5
 DEFAULT_SVD_RCOND = 1e-12
@@ -86,10 +96,37 @@ DEFAULT_DOM_TOL = 1e-8
 # Human-facing experiment brands (logs / run_config / notebook).
 A4_EXPERIMENT_TAG = "v1.1-sqrtgram"
 A5_EXPERIMENT_TAG = "v1.2-sigma-sqrt"
+A6_EXPERIMENT_TAG = "v1.3-a6-rpe-std-k5"
 EXPERIMENT_TAGS: dict[str, str] = {
     "a4": A4_EXPERIMENT_TAG,
     "a5": A5_EXPERIMENT_TAG,
+    "a6": A6_EXPERIMENT_TAG,
+    "a9a": "v1.3-a9a-slack-rpe-k5",
+    "a9b": "v1.3-a9b-slack-rpe-k5",
 }
+
+RPE_FEATURE_NAMES_A9A: tuple[str, ...] = RPE_FEATURE_NAMES_EQUAL + (
+    "Zred_Re",
+    "Zred_Im",
+    "RIIred_Re",
+    "RIIred_Im",
+    "RVVred_Re",
+    "RVVred_Im",
+)
+RPE_FEATURE_NAMES_A9B: tuple[str, ...] = (
+    "ZLL_Re",
+    "ZLL_Im",
+    "RIILL_Re",
+    "RIILL_Im",
+    "RVVLL_Re",
+    "RVVLL_Im",
+    "TLS_Re",
+    "TLS_Im",
+    "TSL_Re",
+    "TSL_Im",
+    "YSred_Re",
+    "YSred_Im",
+)
 
 _ACTIVE_VARIANT = DEFAULT_RPE_VARIANT
 _ACTIVE_ALPHA = DEFAULT_RPE_ALPHA
@@ -105,21 +142,27 @@ def normalize_rpe_variant(variant: str | None) -> str:
 
 def rpe_channels_for_variant(variant: str | None = None) -> int:
     v = normalize_rpe_variant(variant)
-    return 12 if v == "a2" else 6
+    if v in ("a2", "a9a", "a9b"):
+        return 12
+    return 6
 
 
 def rpe_feature_names_for_variant(variant: str | None = None) -> tuple[str, ...]:
     v = normalize_rpe_variant(variant)
     if v == "a2":
         return RPE_FEATURE_NAMES_12
-    if v in ("a4", "a5"):
+    if v == "a9a":
+        return RPE_FEATURE_NAMES_A9A
+    if v == "a9b":
+        return RPE_FEATURE_NAMES_A9B
+    if v in ("a4", "a5", "a6"):
         return RPE_FEATURE_NAMES_EQUAL
     return RPE_FEATURE_NAMES
 
 
 def variant_uses_standardization(variant: str | None = None) -> bool:
-    # A4/A5 are raw equal-family matrices (user formula); A1/A2/A3 standardize.
-    return normalize_rpe_variant(variant) in ("a1", "a2", "a3")
+    # A4/A5/A9 raw; A1/A2/A3/A6 standardize. A5 itself stays raw.
+    return normalize_rpe_variant(variant) in ("a1", "a2", "a3", "a6")
 
 
 def experiment_tag_for_variant(variant: str | None = None) -> str | None:
@@ -380,8 +423,14 @@ def compute_spectral_rpe(
     variant: str | None = None,
     alpha: float | None = None,
     dom_tol: float = DEFAULT_DOM_TOL,
+    types: np.ndarray | None = None,
+    slack_indices: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Build raw spectral RPE ``(N, N, C)`` for the requested variant (no standardization)."""
+    """Build raw spectral RPE ``(N, N, C)`` for the requested variant (no standardization).
+
+    ``a6`` returns the same raw A5 tensor (standardization applied by the caller).
+    ``a9a`` / ``a9b`` require bus types or slack indices for the reduced Y.
+    """
     ybus = np.asarray(ybus, dtype=np.complex128)
     v = normalize_rpe_variant(variant if variant is not None else _ACTIVE_VARIANT)
     a = float(alpha if alpha is not None else _ACTIVE_ALPHA)
@@ -401,9 +450,18 @@ def compute_spectral_rpe(
     elif v == "a4":
         parts = sqrt_gram_matrices(ybus, rcond=rcond)
         r = _stack_complex_channels(parts["Z"], parts["RII"], parts["RVV"])
-    elif v == "a5":
+    elif v in ("a5", "a6"):
+        # A6 uses identical A5 Σ^{-1/2} construction; channel std is separate.
         parts = sigma_mhalf_matrices(ybus, rcond=rcond)
         r = _stack_complex_channels(parts["Z"], parts["RII"], parts["RVV"])
+    elif v == "a9a":
+        r = _compute_a9a_rpe(
+            ybus, rcond=rcond, types=types, slack_indices=slack_indices
+        )
+    elif v == "a9b":
+        r = _compute_a9b_rpe(
+            ybus, rcond=rcond, types=types, slack_indices=slack_indices
+        )
     else:  # a3
         parts = fractional_spectral_matrices(ybus, alpha=a, rcond=rcond)
         r = _stack_complex_channels(parts["Z"], parts["RII"], parts["RVV"])
@@ -448,16 +506,228 @@ def fit_rpe_norm_stats(rpe_list: list[np.ndarray], eps: float = 1e-8) -> RpeNorm
     return RpeNormStats(mean=mean.astype(np.float32), std=std.astype(np.float32))
 
 
+def fit_a6_rpe_norm_stats(
+    samples: list[tuple[np.ndarray, np.ndarray | None]],
+    *,
+    eps: float = 1e-6,
+    min_std: float = 1e-4,
+) -> RpeNormStats:
+    """A6 channel-wise μ,s on TRAIN topologies only (equal topology weight).
+
+    Each sample is ``(rpe_raw [N,N,C], island_mask [N,N] | None)``.
+    * Topologies are weighted equally (do **not** multiply by OP count).
+    * Within a topology, only island-allowed bus pairs contribute (exclude
+      masked cross-island pairs). Virtual-ground is already absent from N×N RPE.
+    * Near-zero channel std is floored by ``max(std, min_std, eps)``.
+    """
+    if not samples:
+        raise ValueError("fit_a6_rpe_norm_stats requires at least one topology RPE")
+    c = int(samples[0][0].shape[-1])
+    # Welford-style equal-topology accumulation of pooled pair stats.
+    # For equal topology weight: mean = avg_t (mean_pairs_t), var via pooled second moment.
+    mean_acc = np.zeros(c, dtype=np.float64)
+    m2_acc = np.zeros(c, dtype=np.float64)
+    n_topo = 0
+    for rpe, island in samples:
+        r = np.asarray(rpe, dtype=np.float64)
+        if r.ndim != 3 or r.shape[-1] != c:
+            raise ValueError(f"expected RPE (N,N,{c}), got {r.shape}")
+        n = r.shape[0]
+        if island is None:
+            mask = np.ones((n, n), dtype=bool)
+        else:
+            mask = np.asarray(island, dtype=bool)
+            if mask.shape != (n, n):
+                raise ValueError(f"island_mask shape {mask.shape} != {(n, n)}")
+        # Exclude self-pairs optional? Keep diagonal — physically meaningful.
+        vals = r[mask]  # (P, C)
+        if vals.size == 0:
+            continue
+        mu_t = vals.mean(axis=0)
+        # Population second moment about mu_t for within-topo; for equal-topo
+        # global mean we average topology means, and std from all weighted pairs
+        # with equal topo mass: expand as mean of per-topo means / vars.
+        var_t = vals.var(axis=0)  # population
+        mean_acc += mu_t
+        m2_acc += var_t + mu_t * mu_t  # E[x^2] per topo
+        n_topo += 1
+    if n_topo == 0:
+        raise ValueError("no valid pairs for A6 RPE norm fit")
+    mean = mean_acc / n_topo
+    ex2 = m2_acc / n_topo
+    var = np.maximum(ex2 - mean * mean, 0.0)
+    std = np.sqrt(var)
+    std = np.maximum(std, max(float(min_std), float(eps)))
+    return RpeNormStats(mean=mean.astype(np.float32), std=std.astype(np.float32))
+
+
+def _slack_index_list(
+    n: int,
+    types: np.ndarray | None,
+    slack_indices: np.ndarray | None,
+) -> np.ndarray:
+    if slack_indices is not None:
+        s = np.asarray(slack_indices, dtype=np.int64).ravel()
+        if s.size == 0:
+            raise ValueError("slack_indices empty")
+        return s
+    if types is None:
+        # Default: bus 0 as slack when unspecified (unit tests / synthetic).
+        return np.array([0], dtype=np.int64)
+    t = np.asarray(types, dtype=np.int64).ravel()
+    # TYPE_SLACK = 2 in graph.py
+    s = np.flatnonzero(t == 2).astype(np.int64)
+    if s.size == 0:
+        raise ValueError("no slack bus in types for A9 RPE")
+    return s
+
+
+def _stable_solve(a: np.ndarray, b: np.ndarray, rcond: float) -> np.ndarray:
+    """Least-squares solve with SVD fallback for reduced Y blocks."""
+    a = np.asarray(a, dtype=np.complex128)
+    b = np.asarray(b, dtype=np.complex128)
+    try:
+        x, *_ = np.linalg.lstsq(a, b, rcond=rcond)
+        return x
+    except np.linalg.LinAlgError:
+        return np.linalg.pinv(a, rcond=rcond) @ b
+
+
+def slack_conditioned_matrices(
+    ybus: np.ndarray,
+    *,
+    types: np.ndarray | None = None,
+    slack_indices: np.ndarray | None = None,
+    rcond: float = DEFAULT_SVD_RCOND,
+) -> dict[str, Any]:
+    """Reduced Y_LL SVD with Σ^{-1/2}; T_LS, T_SL, Y_S,red via stable solves.
+
+    Multi-island / multi-slack: all slack buses are removed into the S block;
+    remaining load/PV buses form L. Cross-island pairs in the padded full-N
+    tensors remain zero (caller may also apply island_mask).
+    """
+    y = np.asarray(ybus, dtype=np.complex128)
+    n = y.shape[0]
+    s_idx = _slack_index_list(n, types, slack_indices)
+    s_set = set(int(i) for i in s_idx.tolist())
+    l_idx = np.array([i for i in range(n) if i not in s_set], dtype=np.int64)
+    n_l, n_s = int(l_idx.size), int(s_idx.size)
+    empty = {
+        "L": l_idx,
+        "S": s_idx,
+        "Z_LL": np.zeros((n_l, n_l), dtype=np.complex128),
+        "RII_LL": np.zeros((n_l, n_l), dtype=np.complex128),
+        "RVV_LL": np.zeros((n_l, n_l), dtype=np.complex128),
+        "T_LS": np.zeros((n_l, n_s), dtype=np.complex128),
+        "T_SL": np.zeros((n_s, n_l), dtype=np.complex128),
+        "Y_S_red": np.zeros((n_s, n_s), dtype=np.complex128),
+        "s": np.zeros(0, dtype=np.float64),
+    }
+    if n_l == 0:
+        return empty
+    y_ll = y[np.ix_(l_idx, l_idx)]
+    y_ls = y[np.ix_(l_idx, s_idx)]
+    y_sl = y[np.ix_(s_idx, l_idx)]
+    y_ss = y[np.ix_(s_idx, s_idx)]
+    parts = equal_family_matrices(y_ll, power=0.5, rcond=rcond)
+    z_ll, rii_ll, rvv_ll = parts["Z"], parts["RII"], parts["RVV"]
+    # T_LS ≈ - Y_LL^{-1} Y_LS  (via Z_LL ≈ Y_LL^† under equal-family p=0.5? use solve)
+    # Prefer direct stable solve on Y_LL for transfer maps.
+    t_ls = -_stable_solve(y_ll, y_ls, rcond)
+    t_sl = -_stable_solve(y_ll.T, y_sl.T, rcond).T
+    # Y_S,red = Y_SS + Y_SL T_LS  (Schur complement style)
+    y_s_red = y_ss + y_sl @ t_ls
+    return {
+        "L": l_idx,
+        "S": s_idx,
+        "Z_LL": z_ll,
+        "RII_LL": rii_ll,
+        "RVV_LL": rvv_ll,
+        "T_LS": t_ls,
+        "T_SL": t_sl,
+        "Y_S_red": y_s_red,
+        "s": parts["s"],
+        "U": parts.get("U"),
+        "V": parts.get("V"),
+    }
+
+
+def _pad_ll_to_full(n: int, l_idx: np.ndarray, mat_ll: np.ndarray) -> np.ndarray:
+    out = np.zeros((n, n), dtype=np.complex128)
+    if l_idx.size and mat_ll.size:
+        out[np.ix_(l_idx, l_idx)] = mat_ll
+    return out
+
+
+def _compute_a9a_rpe(
+    ybus: np.ndarray,
+    *,
+    rcond: float,
+    types: np.ndarray | None,
+    slack_indices: np.ndarray | None,
+) -> np.ndarray:
+    """6 full-Y A5 channels + 6 slack-conditioned (padded/masked) channels."""
+    full = sigma_mhalf_matrices(ybus, rcond=rcond)
+    r_full = _stack_complex_channels(full["Z"], full["RII"], full["RVV"])
+    red = slack_conditioned_matrices(
+        ybus, types=types, slack_indices=slack_indices, rcond=rcond
+    )
+    n = ybus.shape[0]
+    z_pad = _pad_ll_to_full(n, red["L"], red["Z_LL"])
+    rii_pad = _pad_ll_to_full(n, red["L"], red["RII_LL"])
+    rvv_pad = _pad_ll_to_full(n, red["L"], red["RVV_LL"])
+    r_red = _stack_complex_channels(z_pad, rii_pad, rvv_pad)
+    return np.concatenate([r_full, r_red], axis=-1).astype(np.float32)
+
+
+def _compute_a9b_rpe(
+    ybus: np.ndarray,
+    *,
+    rcond: float,
+    types: np.ndarray | None,
+    slack_indices: np.ndarray | None,
+) -> np.ndarray:
+    """Slack-conditioned LL channels + separate slack-related channels/projections."""
+    n = int(ybus.shape[0])
+    red = slack_conditioned_matrices(
+        ybus, types=types, slack_indices=slack_indices, rcond=rcond
+    )
+    l_idx, s_idx = red["L"], red["S"]
+    z_pad = _pad_ll_to_full(n, l_idx, red["Z_LL"])
+    rii_pad = _pad_ll_to_full(n, l_idx, red["RII_LL"])
+    rvv_pad = _pad_ll_to_full(n, l_idx, red["RVV_LL"])
+    # Slack-related: broadcast T_LS / T_SL / Y_S,red into N×N planes (sparse fill).
+    t_ls_full = np.zeros((n, n), dtype=np.complex128)
+    t_sl_full = np.zeros((n, n), dtype=np.complex128)
+    ys_full = np.zeros((n, n), dtype=np.complex128)
+    if l_idx.size and s_idx.size:
+        t_ls_full[np.ix_(l_idx, s_idx)] = red["T_LS"]
+        t_sl_full[np.ix_(s_idx, l_idx)] = red["T_SL"]
+        ys_full[np.ix_(s_idx, s_idx)] = red["Y_S_red"]
+    return _stack_complex_channels(
+        z_pad, rii_pad, rvv_pad, t_ls_full, t_sl_full, ys_full
+    ).astype(np.float32)
+
+
 def spectral_energy_diagnostics(
     ybus: np.ndarray,
     *,
     rcond: float = DEFAULT_SVD_RCOND,
     dom_tol: float = DEFAULT_DOM_TOL,
     energy_thresh: float = 0.99,
+    variant: str | None = None,
+    alpha: float | None = None,
 ) -> dict[str, Any]:
-    """Singular-value energy distribution + effective rank for reporting."""
+    """Singular-value energy distribution + effective rank for reporting.
+
+    Always reports classic ``1/σ`` / ``1/σ²`` energies. When ``variant`` is A4/A5
+    (or fractional A3), also reports the **actual family weights** used to build
+    RPE: A4 → ``1/σ``, A5 → ``1/√σ``, A3 → ``1/σ^α``.
+    """
     parts = spectral_split_matrices(ybus, rcond=rcond, dom_tol=dom_tol)
     s_asc = np.asarray(parts["s_asc"], dtype=np.float64)
+    v = normalize_rpe_variant(variant) if variant is not None else None
+    a = float(alpha if alpha is not None else DEFAULT_RPE_ALPHA)
     if s_asc.size == 0:
         return {
             "n_modes": 0,
@@ -471,6 +741,8 @@ def spectral_energy_diagnostics(
             "recon_err_Z": float("nan"),
             "recon_err_RII": float("nan"),
             "recon_err_RVV": float("nan"),
+            "variant": v,
+            "active_weight": None,
         }
     inv = 1.0 / s_asc
     inv2 = inv * inv
@@ -496,7 +768,7 @@ def spectral_energy_diagnostics(
     z_err = float(np.max(np.abs(parts["Z_dom"] + parts["Z_rem"] - parts["Z"])))
     rii_err = float(np.max(np.abs(parts["RII_dom"] + parts["RII_rem"] - parts["RII"])))
     rvv_err = float(np.max(np.abs(parts["RVV_dom"] + parts["RVV_rem"] - parts["RVV"])))
-    return {
+    out: dict[str, Any] = {
         "n_modes": int(s_asc.size),
         "n_dom": int(dom.sum()),
         "energy_frac_dom_inv": frac_dom_inv,
@@ -510,7 +782,47 @@ def spectral_energy_diagnostics(
         "recon_err_Z": z_err,
         "recon_err_RII": rii_err,
         "recon_err_RVV": rvv_err,
+        "variant": v,
+        # Reference (always): original inverse spectrum — not A5 weights.
+        "mode1_inv": float(inv[0]),
+        "mode1_inv2": float(inv2[0]),
+        "ratio_m1_m2_inv": float(inv[0] / inv[1]) if s_asc.size > 1 else float("nan"),
     }
+
+    # Active family weight used by the variant's RPE construction.
+    if v == "a5":
+        coeffs = np.power(inv, 0.5)  # 1/sqrt(σ)
+        weight_name = "1/sqrt(sigma)"
+    elif v == "a4":
+        coeffs = inv.copy()  # equal-family 1/σ on VI/II/VV
+        weight_name = "1/sigma (equal-family)"
+    elif v == "a3":
+        coeffs = np.power(inv, a)
+        weight_name = f"1/sigma^{a:g}"
+    elif v in ("a0", "a1", "a2"):
+        coeffs = inv.copy()
+        weight_name = "1/sigma (VI); 1/sigma^2 (II/VV Gram)"
+    else:
+        coeffs = inv.copy()
+        weight_name = "1/sigma (default reference)"
+
+    e_w = coeffs**2
+    out["active_weight"] = weight_name
+    out["energy_frac_dom_active"] = float(e_w[dom].sum() / max(e_w.sum(), 1e-30))
+    out["effective_rank_active"] = _eff_rank(e_w)
+    out["mode1_active"] = float(coeffs[0])
+    out["mode2_active"] = float(coeffs[1]) if coeffs.size > 1 else float("nan")
+    out["ratio_m1_m2_active"] = (
+        float(coeffs[0] / coeffs[1]) if coeffs.size > 1 else float("nan")
+    )
+    # Explicit A5 aliases so Colab logs do not confuse inv vs mhalf.
+    if v == "a5":
+        out["energy_frac_dom_mhalf"] = out["energy_frac_dom_active"]
+        out["effective_rank_mhalf"] = out["effective_rank_active"]
+        out["mode1_mhalf"] = out["mode1_active"]
+        out["mode2_mhalf"] = out["mode2_active"]
+        out["ratio_m1_m2_mhalf"] = out["ratio_m1_m2_active"]
+    return out
 
 
 def channel_stats_report(rpe: np.ndarray, names: tuple[str, ...] | None = None) -> list[dict[str, float]]:

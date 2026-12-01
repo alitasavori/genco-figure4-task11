@@ -169,3 +169,135 @@ def power_physics_pbl(x_hat: torch.Tensor, ybus: torch.Tensor) -> torch.Tensor:
     """Mean per-bus ``sqrt(ΔP²+ΔQ²)`` — same aggregation as reported ``val_PBL``."""
     r = power_residuals(x_hat, ybus)
     return torch.sqrt(r[..., 0].pow(2) + r[..., 1].pow(2)).mean()
+
+
+def power_physics_loss_balanced(
+    x_hat: torch.Tensor,
+    ybus: torch.Tensor,
+    types: torch.Tensor,
+) -> torch.Tensor:
+    """A13 — bus-type-balanced ``L_phys`` with equal ω for present types.
+
+    Per-type mean of ``ΔP²+ΔQ²``, then average over types that appear in the
+    batch (no div-by-zero). Eval PBL stays the unweighted ``power_physics_pbl``.
+    """
+    r = power_residuals(x_hat, ybus)
+    sq = r[..., 0].pow(2) + r[..., 1].pow(2)
+    if x_hat.dim() == 3:
+        b, n = x_hat.shape[:2]
+        sq = sq.reshape(b * n)
+        typ = types.unsqueeze(0).expand(b, n).reshape(b * n)
+    else:
+        typ = types
+    parts: list[torch.Tensor] = []
+    for t in (TYPE_PQ, TYPE_PV, TYPE_SLACK):
+        m = typ == t
+        if m.any():
+            parts.append(sq[m].mean())
+    if not parts:
+        return x_hat.new_tensor(0.0)
+    return torch.stack(parts).mean()
+
+
+def fit_branch_dtheta_scale(
+    targets: torch.Tensor | np.ndarray,
+    edge_index: torch.Tensor | np.ndarray,
+    num_buses: int,
+    *,
+    min_scale: float = 1e-3,
+    fallback: float = 0.1,
+) -> float:
+    """Train-set std of wrapped branch angle differences (active physical edges)."""
+    if isinstance(targets, np.ndarray):
+        tgt = torch.as_tensor(targets, dtype=torch.float64)
+    else:
+        tgt = targets.detach().float().cpu()
+    if isinstance(edge_index, np.ndarray):
+        ei = torch.as_tensor(edge_index, dtype=torch.long)
+    else:
+        ei = edge_index.detach().long().cpu()
+    if tgt.dim() == 2:
+        tgt = tgt.unsqueeze(0)
+    recv, send = ei[0], ei[1]
+    phys = (recv < num_buses) & (send < num_buses)
+    if not phys.any():
+        return float(fallback)
+    r, s = recv[phys], send[phys]
+    dth = angle_wrap_error(tgt[:, r, 3], tgt[:, s, 3]).reshape(-1)
+    if dth.numel() < 2:
+        return float(fallback)
+    raw = float(dth.std(unbiased=False).clamp_min(0.0))
+    if not (raw == raw) or raw < min_scale:
+        return float(fallback)
+    return float(max(raw, min_scale))
+
+
+def branch_dtheta_loss(
+    x_hat: torch.Tensor,
+    x_star: torch.Tensor,
+    edge_index: torch.Tensor,
+    num_buses: int,
+    *,
+    scale: float = 0.1,
+    gamma: float = 0.1,
+) -> torch.Tensor:
+    """A12 — branch Δθ supervision with wrap + train scale.
+
+    Active physical branches only (both ends < num_buses); includes
+    slack-connected; excludes virtual-ground. ``gamma`` in {0.01, 0.1, 1.0}.
+    """
+    recv, send = edge_index[0], edge_index[1]
+    phys = (recv < num_buses) & (send < num_buses)
+    if not phys.any():
+        return x_hat.new_tensor(0.0)
+    r, s = recv[phys], send[phys]
+    if x_hat.dim() == 3:
+        d_hat = angle_wrap_error(x_hat[:, r, 3], x_hat[:, s, 3])
+        d_star = angle_wrap_error(x_star[:, r, 3], x_star[:, s, 3])
+    else:
+        d_hat = angle_wrap_error(x_hat[r, 3], x_hat[s, 3])
+        d_star = angle_wrap_error(x_star[r, 3], x_star[s, 3])
+    err = angle_wrap_error(d_hat, d_star) / max(float(scale), 1e-8)
+    return float(gamma) * err.pow(2).mean()
+
+
+def total_train_loss(
+    x_hat: torch.Tensor,
+    x_star: torch.Tensor,
+    types: torch.Tensor,
+    ybus: torch.Tensor,
+    *,
+    scales: dict[str, float] | None = None,
+    lambda_physics: float = 1.0,
+    balanced_phys: bool = False,
+    edge_index: torch.Tensor | None = None,
+    num_buses: int | None = None,
+    branch_dtheta: bool = False,
+    dtheta_scale: float = 0.1,
+    gamma_theta: float = 0.1,
+) -> dict[str, torch.Tensor]:
+    """Compose supervised + physics (+ optional A12/A13) for one named experiment."""
+    parts = supervised_loss_components(x_hat, x_star, types, scales)
+    if balanced_phys:
+        l_phys = power_physics_loss_balanced(x_hat, ybus, types)
+    else:
+        l_phys = power_physics_loss(x_hat, ybus)
+    parts["phys"] = l_phys
+    total = parts["sup"] + float(lambda_physics) * l_phys
+    if branch_dtheta:
+        if edge_index is None or num_buses is None:
+            raise ValueError("branch_dtheta requires edge_index and num_buses")
+        l_th = branch_dtheta_loss(
+            x_hat,
+            x_star,
+            edge_index,
+            int(num_buses),
+            scale=float(dtheta_scale),
+            gamma=float(gamma_theta),
+        )
+        parts["dtheta"] = l_th
+        total = total + l_th
+    else:
+        parts["dtheta"] = x_hat.new_tensor(0.0)
+    parts["total"] = total
+    return parts

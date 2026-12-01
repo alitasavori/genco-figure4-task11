@@ -11,12 +11,26 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from piggn_grit_v10.arch_variants import (
+    COMBINE_LATER_NOTES,
+    configure_arch,
+    experiment_tag_for_arch,
+    is_isolated_arch_variant,
+    normalize_arch_variant,
+    out_prefix_for_arch,
+    parse_arch_variant_from_env,
+    resolve_arch_flags,
+    rpe_key_for_arch,
+)
 from piggn_grit_v10.losses import (
     DEFAULT_SUPERVISED_SCALES,
+    fit_branch_dtheta_scale,
     fit_supervised_scales,
     power_physics_loss,
+    power_physics_loss_balanced,
     power_physics_pbl,
     supervised_loss_components,
+    total_train_loss,
 )
 from piggn_grit_v10.metrics import format_pbl_report
 from piggn_grit_v10.model import PiGnnGritConfig, PiGnnGritV10
@@ -133,18 +147,54 @@ EXPERIMENT_OUT_PREFIX = V10_OUT_PREFIX
 
 
 def experiment_out_prefix(variant: str | None = None) -> str:
-    """Run-folder stem for the active RPE experiment family."""
-    v = normalize_rpe_variant(variant)
-    if v == "a4":
-        return A4_OUT_PREFIX
-    if v == "a5":
-        return A5_OUT_PREFIX
-    return V10_OUT_PREFIX
+    """Run-folder stem for the active arch / RPE experiment family."""
+    try:
+        return out_prefix_for_arch(variant)
+    except ValueError:
+        v = normalize_rpe_variant(variant)
+        if v == "a4":
+            return A4_OUT_PREFIX
+        if v == "a5":
+            return A5_OUT_PREFIX
+        return V10_OUT_PREFIX
 
 
 def default_out_dir(fraction: float, variant: str | None = None) -> Path:
     prefix = experiment_out_prefix(variant)
     return Path(f"results/{prefix}_{fraction_slug(fraction)}")
+
+
+def allow_cross_fraction_resume() -> bool:
+    """Cross-fraction sibling resume is blocked unless explicitly opted in."""
+    return os.environ.get("ALLOW_CROSS_FRACTION_RESUME", "").strip() in (
+        "1",
+        "true",
+        "True",
+        "yes",
+        "YES",
+    )
+
+
+def parse_fraction_from_out_dir(path: Path | str) -> float | None:
+    """Extract DATA_FRACTION from ``…_f0p3`` / ``…_f1`` stem; None if untagged."""
+    import re
+
+    name = Path(path).name
+    m = re.search(r"_f(\d+)p(\d+)$", name)
+    if m:
+        return float(f"{m.group(1)}.{m.group(2)}")
+    m = re.search(r"_f(\d+)$", name)
+    if m:
+        return float(m.group(1))
+    return None
+
+
+def _fractions_match(a: float | None, b: float, *, tol: float = 1e-9) -> bool:
+    if a is None:
+        # Untagged / legacy: treat as compatible only when cross-fraction is allowed,
+        # or when the requested fraction is exactly 1.0 (legacy often means full data).
+        return allow_cross_fraction_resume() or abs(float(b) - 1.0) < tol
+    return abs(float(a) - float(b)) <= tol
 
 
 def candidate_resume_dirs(
@@ -158,13 +208,21 @@ def candidate_resume_dirs(
     Prefer the current fraction-tagged out, then (A0–A3 only) legacy untagged,
     then other siblings of the **same experiment stem**. Isolated A4/A5 never
     fall back to ``…_pfdelta`` / each other.
+
+    Cross-fraction siblings (``_f0p3`` vs ``_f1``) are **excluded by default**;
+    set ``ALLOW_CROSS_FRACTION_RESUME=1`` to re-enable the old fallback behaviour.
     """
-    v = normalize_rpe_variant(variant)
+    try:
+        v = normalize_arch_variant(variant)
+        isolated = is_isolated_arch_variant(v)
+    except ValueError:
+        v = normalize_rpe_variant(variant)
+        isolated = is_isolated_rpe_variant(v)
     prefix = experiment_out_prefix(v)
     tagged = default_out_dir(fraction, variant=v)
     ordered: list[Path] = [Path(out_dir), tagged]
-    isolated = is_isolated_rpe_variant(v)
-    if not isolated:
+    cross_ok = allow_cross_fraction_resume()
+    if not isolated and (cross_ok or abs(float(fraction) - 1.0) < 1e-12):
         ordered.append(LEGACY_OUT_DIR)
     parent = Path("results")
     if parent.is_dir():
@@ -176,6 +234,9 @@ def candidate_resume_dirs(
             if not isolated and name == LEGACY_OUT_DIR.name:
                 continue
             if not name.startswith(f"{prefix}_"):
+                continue
+            child_frac = parse_fraction_from_out_dir(child)
+            if not cross_ok and not _fractions_match(child_frac, fraction):
                 continue
             mtime = 0.0
             for last in child.glob("seed_*/last.pt"):
@@ -190,6 +251,7 @@ def candidate_resume_dirs(
     uniq: list[Path] = []
     seen: set[str] = set()
     for path in ordered:
+        # Always keep current out_dir / tagged path even if fraction tag parse fails.
         key = str(path.resolve()) if path.exists() else str(path)
         if key in seen:
             continue
@@ -243,12 +305,36 @@ def _save_checkpoint(
     val_pbl: float | None = None,
     optimizer: torch.optim.Optimizer | None = None,
     rpe_variant: str | None = None,
+    arch_variant: str | None = None,
+    supervised_scales: dict[str, float] | None = None,
+    data_fraction: float | None = None,
+    dtheta_scale: float | None = None,
+    gamma_theta: float | None = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    variant = normalize_rpe_variant(
-        rpe_variant if rpe_variant is not None else active_rpe_variant()
-    )
-    channels = int(getattr(cfg, "rpe_dim", 0) or rpe_channels_for_variant(variant))
+    # Prefer explicit arch_variant; else rpe_variant (legacy callers); else cfg.
+    if arch_variant is not None:
+        arch = normalize_arch_variant(arch_variant)
+    elif rpe_variant is not None:
+        try:
+            arch = normalize_arch_variant(rpe_variant)
+        except ValueError:
+            arch = str(rpe_variant).strip().lower()
+    else:
+        arch = normalize_arch_variant(
+            getattr(cfg, "arch_variant", None) or DEFAULT_RPE_VARIANT
+        )
+    # Persist both arch id and RPE construction key (a6 → a5 key, etc.).
+    try:
+        rpe_key = rpe_key_for_arch(arch)
+    except ValueError:
+        rpe_key = str(arch)
+    if rpe_variant is not None:
+        try:
+            rpe_key = normalize_rpe_variant(rpe_variant)
+        except ValueError:
+            rpe_key = str(rpe_variant)
+    channels = int(getattr(cfg, "rpe_dim", 0) or rpe_channels_for_variant(rpe_key))
     payload = {
         "model": model.state_dict(),
         "config": cfg,
@@ -256,16 +342,39 @@ def _save_checkpoint(
         "epoch": epoch,
         "epochs": epochs,
         "rpe_norm": _rpe_norm_state(rpe_norm),
-        "rpe_variant": variant,
+        "rpe_variant": rpe_key,
+        "arch_variant": arch,
         "rpe_channels": channels,
-        "experiment_tag": experiment_tag_for_variant(variant),
+        "k_layers": int(getattr(cfg, "k_layers", 3)),
+        "experiment_tag": experiment_tag_for_arch(arch)
+        or experiment_tag_for_variant(rpe_key),
     }
     if val_pbl is not None:
         payload["val_pbl_mean"] = float(val_pbl)
     if optimizer is not None:
         payload["optimizer"] = optimizer.state_dict()
+    if supervised_scales is not None:
+        payload["supervised_scales"] = {k: float(v) for k, v in supervised_scales.items()}
+    if data_fraction is not None:
+        payload["data_fraction"] = float(data_fraction)
+    if dtheta_scale is not None:
+        payload["dtheta_scale"] = float(dtheta_scale)
+    if gamma_theta is not None:
+        payload["gamma_theta"] = float(gamma_theta)
     torch.save(payload, path)
     print(f"wrote {path}", flush=True)
+
+
+def _scales_from_payload(payload: dict) -> dict[str, float] | None:
+    raw = payload.get("supervised_scales")
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, float] = {}
+    for key in ("P", "Q", "V", "theta"):
+        if key not in raw:
+            return None
+        out[key] = float(raw[key])
+    return out
 
 
 def _load_pbl_history(seed_dir: Path) -> list[dict[str, float]]:
@@ -296,26 +405,47 @@ def _checkpoint_config_compatible(
     model: PiGnnGritV10,
     *,
     rpe_variant: str | None = None,
+    arch_variant: str | None = None,
 ) -> str | None:
     """Return a short reason if checkpoint config is incompatible, else None.
 
-    Strictly rejects RPE channel-count / variant mismatches when the checkpoint
-    records them (prevents loading A2 12-ch into A4 6-ch and vice versa).
+    Strictly rejects arch / RPE / k_layers / channel mismatches (prevents loading
+    A5 3-layer into A6 5-layer, A2 12-ch into A4 6-ch, cross-stem resumes, etc.).
     """
     mismatches: list[str] = []
-    want_variant = (
-        normalize_rpe_variant(rpe_variant)
-        if rpe_variant is not None
-        else None
+    want_arch = (
+        normalize_arch_variant(arch_variant)
+        if arch_variant is not None
+        else normalize_arch_variant(getattr(model.cfg, "arch_variant", None))
     )
+    ckpt_arch = payload.get("arch_variant") or payload.get("rpe_variant")
+    if ckpt_arch is not None and want_arch is not None:
+        try:
+            got_a = normalize_arch_variant(str(ckpt_arch))
+        except ValueError:
+            got_a = str(ckpt_arch).strip().lower()
+        if got_a != want_arch:
+            mismatches.append(f"arch_variant: ckpt={ckpt_arch!r} now={want_arch!r}")
+
+    want_rpe = None
+    if rpe_variant is not None:
+        try:
+            want_rpe = normalize_rpe_variant(rpe_variant)
+        except ValueError:
+            want_rpe = str(rpe_variant).strip().lower()
+    elif want_arch is not None:
+        want_rpe = rpe_key_for_arch(want_arch)
     ckpt_variant = payload.get("rpe_variant")
-    if ckpt_variant is not None and want_variant is not None:
+    if ckpt_variant is not None and want_rpe is not None:
         try:
             got_v = normalize_rpe_variant(str(ckpt_variant))
         except ValueError:
             got_v = str(ckpt_variant).strip().lower()
-        if got_v != want_variant:
-            mismatches.append(f"rpe_variant: ckpt={ckpt_variant!r} now={want_variant!r}")
+        # a6 checkpoints may store rpe_key=a5; accept matching construction key.
+        if got_v != want_rpe and not (
+            want_arch == "a6" and got_v in ("a5", "a6") and want_rpe in ("a5", "a6")
+        ):
+            mismatches.append(f"rpe_variant: ckpt={ckpt_variant!r} now={want_rpe!r}")
     ckpt_channels = payload.get("rpe_channels")
     want_channels = int(getattr(model.cfg, "rpe_dim", 0) or 0)
     if ckpt_channels is not None and want_channels > 0:
@@ -323,11 +453,15 @@ def _checkpoint_config_compatible(
             mismatches.append(
                 f"rpe_channels: ckpt={ckpt_channels!r} now={want_channels!r}"
             )
+    ckpt_k = payload.get("k_layers")
+    want_k = int(getattr(model.cfg, "k_layers", 0) or 0)
+    if ckpt_k is not None and want_k > 0 and int(ckpt_k) != want_k:
+        mismatches.append(f"k_layers: ckpt={ckpt_k!r} now={want_k!r}")
 
     cfg = payload.get("config")
     if cfg is not None:
         want = model.cfg
-        fields = ("d", "d_e", "d_p", "k_layers", "heads", "rpe_dim")
+        fields = ("d", "d_e", "d_p", "k_layers", "heads", "rpe_dim", "edge_raw_dim")
         if isinstance(cfg, PiGnnGritConfig):
             got = {k: getattr(cfg, k, None) for k in fields}
         elif isinstance(cfg, dict):
@@ -352,6 +486,7 @@ def _try_load_resume_payload(
     device: torch.device,
     quiet: bool = False,
     rpe_variant: str | None = None,
+    arch_variant: str | None = None,
 ) -> tuple[dict | None, str | None]:
     """Try to load ``last.pt``. Returns ``(payload, error_reason)``."""
     try:
@@ -366,7 +501,10 @@ def _try_load_resume_payload(
     if not isinstance(payload, dict) or "model" not in payload:
         return None, "missing model weights"
     cfg_reason = _checkpoint_config_compatible(
-        payload, model, rpe_variant=rpe_variant
+        payload,
+        model,
+        rpe_variant=rpe_variant,
+        arch_variant=arch_variant,
     )
     if cfg_reason is not None:
         return None, cfg_reason
@@ -401,11 +539,37 @@ def _try_resume(
     epochs: int,
     allow_resume: bool,
     rpe_variant: str | None = None,
-) -> tuple[int, list[dict[str, float]]]:
-    """Load ``last.pt`` from current or legacy/sibling run dirs. Returns (start_epoch, pbl_history)."""
+    arch_variant: str | None = None,
+) -> tuple[int, list[dict[str, float]], dict[str, float] | None]:
+    """Load ``last.pt`` from current or same-fraction sibling dirs.
+
+    Returns ``(start_epoch, pbl_history, supervised_scales_from_ckpt_or_None)``.
+    Cross-fraction siblings are blocked unless ``ALLOW_CROSS_FRACTION_RESUME=1``.
+    """
     pbl_history = _load_pbl_history(seed_dir)
     local_last = seed_dir / "last.pt"
-    variant = normalize_rpe_variant(rpe_variant) if rpe_variant is not None else None
+    # Prefer explicit arch_variant; else treat rpe_variant as the experiment id
+    # (legacy a0–a5 callers pass only rpe_variant). Fall back to model.cfg last.
+    if arch_variant is not None:
+        arch = normalize_arch_variant(arch_variant)
+    elif rpe_variant is not None:
+        try:
+            arch = normalize_arch_variant(rpe_variant)
+        except ValueError:
+            arch = normalize_rpe_variant(rpe_variant)
+    else:
+        arch = normalize_arch_variant(getattr(model.cfg, "arch_variant", None))
+    variant = arch  # resume dirs keyed by experiment stem
+    try:
+        rpe_key = rpe_key_for_arch(arch)
+    except ValueError:
+        rpe_key = str(arch)
+    if rpe_variant is not None:
+        try:
+            rpe_key = normalize_rpe_variant(rpe_variant)
+        except ValueError:
+            rpe_key = str(rpe_variant)
+    cross_ok = allow_cross_fraction_resume()
     if not allow_resume:
         if local_last.is_file():
             print(
@@ -414,7 +578,14 @@ def _try_resume(
             )
         else:
             print("[piggn] resume disabled — starting epoch 1", flush=True)
-        return 1, []
+        return 1, [], None
+
+    if not cross_ok:
+        print(
+            "[piggn] resume: cross-fraction sibling search OFF "
+            "(set ALLOW_CROSS_FRACTION_RESUME=1 to allow)",
+            flush=True,
+        )
 
     candidates, searched = iter_resume_checkpoints(
         out_dir, fraction=fraction, seed=seed, variant=variant
@@ -425,7 +596,7 @@ def _try_resume(
             f"[piggn] resume: no last.pt in {dirs_s}; starting epoch 1",
             flush=True,
         )
-        return 1, pbl_history
+        return 1, pbl_history, None
 
     # Prefer highest epoch among compatible candidates so a weak fraction-tagged
     # epoch-1 last.pt does not hide a legacy ep24 checkpoint.
@@ -434,6 +605,14 @@ def _try_resume(
     clean_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     clean_opt = opt.state_dict()
     for rank, cand in enumerate(candidates):
+        # Directory-level fraction guard (belt-and-suspenders with candidate_resume_dirs).
+        cand_frac = parse_fraction_from_out_dir(cand.parent.parent)
+        if not cross_ok and not _fractions_match(cand_frac, fraction):
+            skip_notes.append(
+                f"{cand} (cross-fraction dir f={cand_frac} vs run f={fraction}; "
+                "set ALLOW_CROSS_FRACTION_RESUME=1)"
+            )
+            continue
         model.load_state_dict(clean_state)
         try:
             opt.load_state_dict(clean_opt)
@@ -445,11 +624,21 @@ def _try_resume(
             opt=opt,
             device=device,
             quiet=True,
-            rpe_variant=variant,
+            rpe_variant=rpe_key,
+            arch_variant=arch,
         )
         if trial_payload is None:
             skip_notes.append(f"{cand} ({err})")
             continue
+        # Payload-level fraction guard (covers untagged dirs that still store data_fraction).
+        ckpt_frac = trial_payload.get("data_fraction")
+        if ckpt_frac is not None and not cross_ok:
+            if abs(float(ckpt_frac) - float(fraction)) > 1e-9:
+                skip_notes.append(
+                    f"{cand} (ckpt data_fraction={ckpt_frac} != run {fraction}; "
+                    "set ALLOW_CROSS_FRACTION_RESUME=1)"
+                )
+                continue
         done_ep = int(trial_payload.get("epoch", 0))
         key = (done_ep, -rank)
         if best is None or key > (best[0], best[1]):
@@ -469,7 +658,7 @@ def _try_resume(
             "starting epoch 1",
             flush=True,
         )
-        return 1, pbl_history
+        return 1, pbl_history, None
 
     done, _neg_rank, last_path, _payload_probe = best
     model.load_state_dict(clean_state)
@@ -483,24 +672,29 @@ def _try_resume(
         opt=opt,
         device=device,
         quiet=False,
-        rpe_variant=variant,
+        rpe_variant=rpe_key,
+        arch_variant=arch,
     )
     if payload is None:
         print(
             f"[piggn] resume: failed to re-load chosen {last_path} ({err}); starting epoch 1",
             flush=True,
         )
-        return 1, pbl_history
+        return 1, pbl_history, None
 
     src_history = _load_pbl_history(last_path.parent)
     if src_history:
         pbl_history = src_history
 
+    ckpt_scales = _scales_from_payload(payload)
     start = done + 1
     val_note = payload.get("val_pbl_mean")
     val_s = f" val_pbl={float(val_note):.6g}" if val_note is not None else ""
+    frac_note = payload.get("data_fraction")
+    frac_s = f" data_fraction={float(frac_note):g}" if frac_note is not None else ""
+    scale_s = " scales=restored" if ckpt_scales is not None else " scales=missing(will keep run fit)"
     print(
-        f"[piggn] resume loaded {last_path} epoch={done}{val_s}",
+        f"[piggn] resume loaded {last_path} epoch={done}{val_s}{frac_s}{scale_s}",
         flush=True,
     )
     if last_path.parent.resolve() != seed_dir.resolve():
@@ -514,9 +708,9 @@ def _try_resume(
             f"[piggn] seed already finished through epoch {done}/{epochs} ({last_path})",
             flush=True,
         )
-        return start, pbl_history
+        return start, pbl_history, ckpt_scales
     print(f"[piggn] continuing from epoch {start}", flush=True)
-    return start, pbl_history
+    return start, pbl_history, ckpt_scales
 
 
 def _ensure_run_config(
@@ -532,11 +726,22 @@ def _ensure_run_config(
     rpe_variant: str = DEFAULT_RPE_VARIANT,
     rpe_alpha: float = DEFAULT_RPE_ALPHA,
     rpe_channels: int | None = None,
+    arch_variant: str | None = None,
+    k_layers: int | None = None,
 ) -> None:
-    """Refuse mixing DATA_FRACTION / batch / RPE knobs into an existing run folder."""
+    """Refuse mixing DATA_FRACTION / batch / RPE / arch knobs into an existing run folder."""
     path = out_dir / "run_config.json"
-    variant = normalize_rpe_variant(rpe_variant)
-    channels = int(rpe_channels if rpe_channels is not None else rpe_channels_for_variant(variant))
+    arch = normalize_arch_variant(arch_variant or rpe_variant)
+    try:
+        variant = normalize_rpe_variant(rpe_variant)
+    except ValueError:
+        variant = rpe_key_for_arch(arch)
+    channels = int(
+        rpe_channels
+        if rpe_channels is not None
+        else resolve_arch_flags(arch).rpe_channels
+    )
+    k = int(k_layers) if k_layers is not None else resolve_arch_flags(arch).k_layers
     wanted = {
         "data_fraction": float(fraction),
         "epochs": int(epochs),
@@ -544,12 +749,17 @@ def _ensure_run_config(
         "micro_batch": int(micro_batch),
         "lambda_physics": float(lambda_physics),
         "seeds": list(seeds),
+        "arch_variant": arch,
         "rpe_variant": variant,
         "rpe_alpha": float(rpe_alpha),
         "rpe_channels": channels,
-        "rpe_standardize": bool(variant_uses_standardization(variant)),
-        "experiment_tag": experiment_tag_for_variant(variant) or "v1.0",
-        "out_prefix": experiment_out_prefix(variant),
+        "k_layers": k,
+        "rpe_standardize": bool(variant_uses_standardization(variant) or arch == "a6"),
+        "experiment_tag": experiment_tag_for_arch(arch)
+        or experiment_tag_for_variant(variant)
+        or "v1.0",
+        "out_prefix": experiment_out_prefix(arch),
+        "combine_later": COMBINE_LATER_NOTES,
     }
     if path.is_file():
         try:
@@ -562,7 +772,7 @@ def _ensure_run_config(
                 continue
             if abs(float(old[key]) - float(wanted[key])) > 1e-9:
                 mismatches.append(f"{key}: existing={old[key]!r} vs this run={wanted[key]!r}")
-        for key in ("rpe_variant", "rpe_channels"):
+        for key in ("rpe_variant", "rpe_channels", "arch_variant", "k_layers"):
             if key not in old:
                 continue
             if str(old[key]).lower() != str(wanted[key]).lower() and old[key] != wanted[key]:
@@ -605,13 +815,32 @@ def train_one_seed(
     run_periodic_diags: bool | None = None,
 ) -> tuple[PiGnnGritV10, dict[str, dict[str, float]]]:
     set_seed(seed)
+    arch_v = normalize_arch_variant(
+        getattr(train_cache, "arch_variant", None)
+        or getattr(train_cache, "rpe_variant", None)
+        or active_rpe_variant()
+    )
+    flags = resolve_arch_flags(arch_v)
     rpe_dim = int(getattr(train_cache, "spectral_rpe_dim", 0) or 0)
     if rpe_dim <= 0:
         # Infer from first topology if cache does not expose a helper.
         static0 = train_cache.static_at(int(train_cache.split.network_index[0].item()))
         rpe_dim = int(static0.spectral_rpe.shape[-1])
-    cfg = PiGnnGritConfig(rpe_dim=rpe_dim)
+    edge_raw = int(getattr(train_cache, "edge_raw_dim", flags.edge_raw_dim) or flags.edge_raw_dim)
+    cfg = PiGnnGritConfig.from_arch(
+        arch_v,
+        k_layers=flags.k_layers,
+        rpe_dim=rpe_dim,
+        edge_raw_dim=edge_raw,
+    )
     model = PiGnnGritV10(cfg).to(device)
+    n_params = sum(p.numel() for p in model.parameters())
+    print(
+        f"[piggn] arch_variant={arch_v} experiment_tag={flags.experiment_tag} "
+        f"k_layers={cfg.k_layers} rpe_dim={cfg.rpe_dim} edge_raw_dim={cfg.edge_raw_dim} "
+        f"params={n_params:,}",
+        flush=True,
+    )
     if run_periodic_diags is None:
         run_periodic_diags = wants_periodic_diagnostics(default=True)
     opt = torch.optim.AdamW(model.parameters(), lr=lr)
@@ -625,10 +854,18 @@ def train_one_seed(
     fig_dir.mkdir(parents=True, exist_ok=True)
     n_steps_est = max(1, (n_train + batch_size - 1) // batch_size)
     fraction = float(data_fraction) if data_fraction is not None else parse_data_fraction()
-    seed_rpe_variant = normalize_rpe_variant(
-        getattr(train_cache, "rpe_variant", None) or active_rpe_variant()
-    )
-    start_epoch, pbl_history = _try_resume(
+    seed_rpe_variant = rpe_key_for_arch(arch_v)
+    try:
+        seed_rpe_variant = normalize_rpe_variant(
+            getattr(train_cache, "rpe_variant", None) or seed_rpe_variant
+        )
+    except ValueError:
+        pass
+    dtheta_scale = float(getattr(train_cache, "dtheta_scale", flags.gamma_theta_default) or 0.1)
+    gamma_theta = float(getattr(train_cache, "gamma_theta", flags.gamma_theta_default) or 0.1)
+    # Scales that would be used if we cold-start (fit on current train pool).
+    scales_fitted = {k: float(v) for k, v in scales.items()}
+    start_epoch, pbl_history, ckpt_scales = _try_resume(
         seed_dir=seed_dir,
         out_dir=out_dir,
         fraction=fraction,
@@ -639,8 +876,64 @@ def train_one_seed(
         epochs=epochs,
         allow_resume=allow_resume,
         rpe_variant=seed_rpe_variant,
+        arch_variant=arch_v,
     )
+    # Never silently re-fit supervised scales on resume — restore from ckpt when present.
+    if start_epoch > 1 and ckpt_scales is not None:
+        scales = dict(ckpt_scales)
+        print(
+            f"[piggn] restored supervised_scales from checkpoint: "
+            f"P={scales['P']:.4g} Q={scales['Q']:.4g} V={scales['V']:.4g} "
+            f"theta={scales['theta']:.4g}",
+            flush=True,
+        )
+        # Detect scale-shift vs weight issues on an identical train prefix batch.
+        try:
+            from piggn_grit_v10.diag_verify import identical_batch_resume_check
+
+            resume_chk = identical_batch_resume_check(
+                model,
+                train_cache,
+                scales=scales_fitted,
+                scales_ckpt=ckpt_scales,
+                n=min(32, int(train_cache.split.count)),
+                eval_batch=micro_batch,
+                lambda_physics=float(lambda_physics),
+            )
+            print(
+                "[piggn] post-resume identical-batch check: "
+                f"L_sup(fitted_scales)={resume_chk.get('L_sup_current_scales')} "
+                f"L_sup(ckpt_scales)={resume_chk.get('L_sup_ckpt_scales')} "
+                f"rel_scale_shift={resume_chk.get('rel_L_sup_scale_shift')} "
+                f"pred_reforward_ok={resume_chk.get('pass_deterministic_forward')}",
+                flush=True,
+            )
+            if resume_chk.get("note"):
+                print(f"[piggn]   note: {resume_chk['note']}", flush=True)
+            (seed_dir / "resume_scale_check.json").write_text(
+                json.dumps(resume_chk, indent=2), encoding="utf-8"
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[piggn] post-resume scale check skipped: {exc}", flush=True)
+    elif start_epoch > 1 and ckpt_scales is None:
+        print(
+            "[piggn] WARNING: resumed without supervised_scales in checkpoint — "
+            "using run-fitted scales (may cause L_sup jump if fraction/data differ). "
+            "New checkpoints will persist scales going forward.",
+            flush=True,
+        )
     last_test: dict[str, dict[str, float]] = {}
+
+    def _ckpt(**kwargs):
+        """Persist scales + data_fraction + arch id on every checkpoint write."""
+        kwargs.setdefault("supervised_scales", scales)
+        kwargs.setdefault("data_fraction", fraction)
+        kwargs.setdefault("rpe_variant", seed_rpe_variant)
+        kwargs.setdefault("arch_variant", arch_v)
+        kwargs.setdefault("dtheta_scale", dtheta_scale)
+        kwargs.setdefault("gamma_theta", gamma_theta)
+        _save_checkpoint(**kwargs)
+
     print(f"[piggn] checkpoints → {seed_dir.resolve()}", flush=True)
     print(f"[piggn] figures     → {fig_dir.resolve()}", flush=True)
     rpe_ablate_on = wants_rpe_ablation(default=True)
@@ -726,7 +1019,7 @@ def train_one_seed(
                     f"(epoch {payload.get('epoch')}, val_pbl={payload.get('val_pbl_mean')})",
                     flush=True,
                 )
-        _save_checkpoint(
+        _ckpt(
             path=out_dir / f"seed_{seed}_last.pt",
             model=model,
             cfg=cfg,
@@ -760,7 +1053,8 @@ def train_one_seed(
             for start in range(0, bs_total, micro_batch):
                 xb = x0[start : start + micro_batch]
                 tb = target[start : start + micro_batch]
-                pred = model.forward_batch(
+                want_aux = bool(flags.intermediate_sup)
+                fwd = model.forward_batch(
                     x0=xb,
                     types=static.types,
                     edge_attr=static.edge_attr,
@@ -769,11 +1063,60 @@ def train_one_seed(
                     island_mask=static.island_mask,
                     ground_index=static.ground_index,
                     num_buses=static.num_buses,
+                    return_aux_preds=want_aux,
                 )
-                parts = supervised_loss_components(pred, tb, static.types, scales)
-                l_phys = power_physics_loss(pred, static.ybus)
+                if want_aux:
+                    pred, extras = fwd
+                else:
+                    pred = fwd
+                    extras = {}
+                parts = total_train_loss(
+                    pred,
+                    tb,
+                    static.types,
+                    static.ybus,
+                    scales=scales,
+                    lambda_physics=float(lambda_physics),
+                    balanced_phys=bool(flags.balanced_phys),
+                    edge_index=static.edge_index,
+                    num_buses=static.num_buses,
+                    branch_dtheta=bool(flags.branch_dtheta_loss),
+                    dtheta_scale=dtheta_scale,
+                    gamma_theta=gamma_theta,
+                )
+                loss = parts["total"]
+                # A8: L_total = Σ β_l (L_sup^l + λ L_phys^l); final layer uses primary decoder.
+                if want_aux and extras.get("aux_preds"):
+                    betas = model.a8_loss_weights()
+                    aux_preds = extras["aux_preds"]
+                    n_layers = len(aux_preds)
+                    terms = []
+                    for li, aux_pred in enumerate(aux_preds):
+                        beta = float(betas[li]) if li < len(betas) else 0.0
+                        if beta == 0.0:
+                            continue
+                        # Intermediate layers: aux decoders. Final layer: primary decoder.
+                        use_pred = pred if li == n_layers - 1 else aux_pred
+                        ap = total_train_loss(
+                            use_pred,
+                            tb,
+                            static.types,
+                            static.ybus,
+                            scales=scales,
+                            lambda_physics=float(lambda_physics),
+                            balanced_phys=bool(flags.balanced_phys),
+                            edge_index=static.edge_index,
+                            num_buses=static.num_buses,
+                            branch_dtheta=False,
+                        )
+                        terms.append(beta * ap["total"])
+                    if terms:
+                        loss = torch.stack(terms).sum()
+                        # Optional A12/A13 extras still on primary prediction.
+                        if flags.branch_dtheta_loss:
+                            loss = loss + parts["dtheta"]
+                l_phys = parts["phys"]
                 l_pbl = power_physics_pbl(pred, static.ybus)
-                loss = parts["sup"] + lambda_physics * l_phys
                 (loss * (xb.shape[0] / bs_total)).backward()
                 w = int(xb.shape[0])
                 running += float(loss.detach()) * w
@@ -814,7 +1157,7 @@ def train_one_seed(
         inv = 1.0 / max(n_train, 1)
 
         # Always refresh last.pt so KeyboardInterrupt mid-run can resume next epoch.
-        _save_checkpoint(
+        _ckpt(
             path=seed_dir / "last.pt",
             model=model,
             cfg=cfg,
@@ -849,7 +1192,7 @@ def train_one_seed(
             )
             print(epoch_line, flush=True)
             ckpt_path = seed_dir / f"epoch_{epoch:03d}.pt"
-            _save_checkpoint(
+            _ckpt(
                 path=ckpt_path,
                 model=model,
                 cfg=cfg,
@@ -861,7 +1204,7 @@ def train_one_seed(
                 optimizer=opt,
             )
             # Overwrite last.pt with val_pbl metadata after the report.
-            _save_checkpoint(
+            _ckpt(
                 path=seed_dir / "last.pt",
                 model=model,
                 cfg=cfg,
@@ -888,7 +1231,7 @@ def train_one_seed(
             if val_mean is not None and float(val_mean) < best_val:
                 best_val = float(val_mean)
                 best_epoch = int(epoch)
-                _save_checkpoint(
+                _ckpt(
                     path=best_path,
                     model=model,
                     cfg=cfg,
@@ -928,9 +1271,32 @@ def train_one_seed(
                         ),
                         eval_batch=micro_batch,
                         lambda_physics=float(lambda_physics),
+                        scales=scales,
                     )
                 except Exception as exc:  # noqa: BLE001 — ablation must not abort training
                     print(f"[piggn] RPE mean-replacement ablation skipped: {exc}", flush=True)
+                # Optional model-issue probes (opt-in; does not change training objective).
+                if os.environ.get("PIGGN_MODEL_ISSUE_PROBES", "").strip() in (
+                    "1",
+                    "true",
+                    "True",
+                ):
+                    try:
+                        from piggn_grit_v10.diag_model_issues import run_model_issue_probes
+
+                        probes = run_model_issue_probes(
+                            model,
+                            val_cache,
+                            scales=scales,
+                            lambda_physics=float(lambda_physics),
+                            sample_n=16,
+                        )
+                        probe_path = seed_dir / "reports" / f"epoch_{epoch:03d}" / "model_issue_probes.json"
+                        probe_path.parent.mkdir(parents=True, exist_ok=True)
+                        probe_path.write_text(json.dumps(probes, indent=2), encoding="utf-8")
+                        print(f"[piggn] model-issue probes → {probe_path}", flush=True)
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[piggn] model-issue probes skipped: {exc}", flush=True)
             _maybe_periodic(epoch)
             if test_caches:
                 try:
@@ -974,7 +1340,7 @@ def train_one_seed(
             f"(no best.pt file; exporting last weights)",
             flush=True,
         )
-    _save_checkpoint(
+    _ckpt(
         path=out_dir / f"seed_{seed}_last.pt",
         model=model,
         cfg=cfg,
@@ -995,6 +1361,9 @@ def load_test_caches(
     *,
     rpe_variant: str | None = None,
     rpe_alpha: float | None = None,
+    edge_raw_dim: int = 2,
+    complete_edges: bool = False,
+    arch_variant: str | None = None,
 ) -> dict[str, GraphTopologyCache]:
     """Load full N / N-1 / N-2 (/ C2I) test once; reuse across seeds."""
     caches: dict[str, GraphTopologyCache] = {}
@@ -1007,13 +1376,18 @@ def load_test_caches(
         except FileNotFoundError as exc:
             print(f"[piggn] skip test {label}: {exc}", flush=True)
             continue
-        caches[label] = GraphTopologyCache(
+        c = GraphTopologyCache(
             split,
             device,
             rpe_norm=rpe_norm,
             rpe_variant=rpe_variant,
             rpe_alpha=rpe_alpha,
+            edge_raw_dim=edge_raw_dim,
+            complete_edges=complete_edges,
         )
+        if arch_variant is not None:
+            c.arch_variant = arch_variant  # type: ignore[attr-defined]
+        caches[label] = c
     return caches
 
 
@@ -1026,16 +1400,26 @@ def _log_rpe_build_diagnostics(
     """Write spectral energy / channel stats for the first train topology."""
     net = train_cache.split.networks[0]
     y = net.ybus.cpu().numpy().astype(np.complex128)
+    types_np = net.types.cpu().numpy().astype(np.int64)
     variant = getattr(train_cache, "rpe_variant", DEFAULT_RPE_VARIANT)
     alpha = float(getattr(train_cache, "rpe_alpha", DEFAULT_RPE_ALPHA))
-    raw = compute_spectral_rpe(y, variant=variant, alpha=alpha)
+    raw = compute_spectral_rpe(y, variant=variant, alpha=alpha, types=types_np)
     applied = rpe_norm.apply(raw) if rpe_norm is not None else raw
     names = active_rpe_feature_names()
+    spectral = spectral_energy_diagnostics(y, variant=variant, alpha=alpha)
+    # Absolute + relative RPE reconstruction / consistency checks.
+    try:
+        from piggn_grit_v10.diag_verify import verify_rpe_reconstruction
+
+        rpe_verify = verify_rpe_reconstruction(y, variant=variant, alpha=alpha)
+    except Exception as exc:  # noqa: BLE001
+        rpe_verify = {"error": str(exc)}
     payload = {
         "rpe_variant": variant,
         "rpe_alpha": alpha,
         "rpe_channels": int(raw.shape[-1]),
-        "spectral_energy": spectral_energy_diagnostics(y),
+        "spectral_energy": spectral,
+        "rpe_abs_rel_verify": rpe_verify,
         "channel_stats_pre_norm": channel_stats_report(raw, names),
         "channel_stats_post_norm": channel_stats_report(applied, names),
         "standardized": rpe_norm is not None,
@@ -1043,11 +1427,15 @@ def _log_rpe_build_diagnostics(
     path = out_dir / "rpe_variant_diagnostics.json"
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     e = payload["spectral_energy"]
+    weight = e.get("active_weight") or "1/sigma"
+    active_e = e.get("energy_frac_dom_active", e.get("energy_frac_dom_inv"))
     print(
         f"[piggn] RPE diagnostics ({variant}, C={raw.shape[-1]}): "
         f"n_modes={e.get('n_modes')} n_dom={e.get('n_dom')} "
-        f"eff_rank_inv={e.get('effective_rank_inv'):.4g} "
-        f"dom_energy(1/σ)={e.get('energy_frac_dom_inv'):.4g} "
+        f"weight={weight} "
+        f"eff_rank_active={e.get('effective_rank_active', e.get('effective_rank_inv')):.4g} "
+        f"dom_energy(active)={active_e:.4g} "
+        f"dom_energy(1/σ ref)={e.get('energy_frac_dom_inv'):.4g} "
         f"recon_Z={e.get('recon_err_Z'):.3g} → {path}",
         flush=True,
     )
@@ -1214,10 +1602,25 @@ def main() -> None:
         type=str,
         default=None,
         help=(
-            "Spectral RPE variant: a0|a1|a2|a3|a4|a5 "
-            "(aliases: sqrt_gram, sigma_mhalf). "
+            "Legacy RPE / arch selector: a0|a1|a2|a3|a4|a5|a6|a7|a8|a9a|a9b|a10|a11|a11b|a12|a13 "
+            "(aliases: sqrt_gram, sigma_mhalf, …). Prefer --arch-variant. "
             f"Default {DEFAULT_RPE_VARIANT} ({A4_EXPERIMENT_TAG}); env PIGGN_RPE_VARIANT"
         ),
+    )
+    p.add_argument(
+        "--arch-variant",
+        type=str,
+        default=None,
+        help=(
+            "Next-gen experiment: a5 (baseline 3L) | a6–a13 (isolated 5L stems). "
+            "Env: ARCH_VARIANT / PIGGN_ARCH_VARIANT. Independently selectable; not combined."
+        ),
+    )
+    p.add_argument(
+        "--gamma-theta",
+        type=float,
+        default=None,
+        help="A12 branch Δθ loss weight γ_θ ∈ {0.01,0.1,1.0}; env PIGGN_GAMMA_THETA",
     )
     p.add_argument(
         "--rpe-alpha",
@@ -1280,28 +1683,55 @@ def main() -> None:
         os.environ["PIGGN_BATCH_SIZE"] = str(args.batch_size)
     if args.micro_batch is not None:
         os.environ["PIGGN_MICRO_BATCH"] = str(args.micro_batch)
-    if args.rpe_variant is not None:
+    if args.arch_variant is not None:
+        os.environ["PIGGN_ARCH_VARIANT"] = str(args.arch_variant)
+        os.environ["ARCH_VARIANT"] = str(args.arch_variant)
+    if args.rpe_variant is not None and args.arch_variant is None:
         os.environ["PIGGN_RPE_VARIANT"] = str(args.rpe_variant)
     if args.rpe_alpha is not None:
         os.environ["PIGGN_RPE_ALPHA"] = str(args.rpe_alpha)
+    if args.gamma_theta is not None:
+        os.environ["PIGGN_GAMMA_THETA"] = str(args.gamma_theta)
 
-    # Resolve RPE variant: CLI > env > default A4 (sqrt-gram). Legacy --rpe-norm with a0 → a1.
-    rpe_variant_raw = (
-        args.rpe_variant
+    # Resolve arch variant: --arch-variant > ARCH_VARIANT env > --rpe-variant > default.
+    arch_raw = (
+        args.arch_variant
+        or os.environ.get("ARCH_VARIANT")
+        or os.environ.get("PIGGN_ARCH_VARIANT")
+        or args.rpe_variant
         or os.environ.get("PIGGN_RPE_VARIANT")
         or DEFAULT_RPE_VARIANT
     )
-    rpe_variant = normalize_rpe_variant(rpe_variant_raw)
-    if args.rpe_norm and rpe_variant == "a0":
+    try:
+        arch_variant = normalize_arch_variant(arch_raw)
+    except ValueError:
+        arch_variant = normalize_rpe_variant(str(arch_raw))
+    if args.rpe_norm and arch_variant == "a0":
         print("[piggn] --rpe-norm with a0 → upgrading to a1 (standardized 6-ch)", flush=True)
-        rpe_variant = "a1"
+        arch_variant = "a1"
+    arch_flags = configure_arch(arch_variant)
+    rpe_key = arch_flags.rpe_key
     rpe_alpha = float(
         args.rpe_alpha
         if args.rpe_alpha is not None
         else os.environ.get("PIGGN_RPE_ALPHA", DEFAULT_RPE_ALPHA)
     )
-    rpe_variant, rpe_alpha, rpe_channels = configure_rpe(rpe_variant, rpe_alpha)
-    out_prefix = experiment_out_prefix(rpe_variant)
+    # configure_rpe needs a key in RPE_VARIANTS (a6/a9a/a9b included).
+    try:
+        rpe_variant, rpe_alpha, rpe_channels = configure_rpe(rpe_key, rpe_alpha)
+    except ValueError:
+        rpe_variant, rpe_alpha, rpe_channels = configure_rpe("a5", rpe_alpha)
+        rpe_channels = arch_flags.rpe_channels
+    # For A6 the construction key is a5 but standardization flag is on a6.
+    if arch_variant == "a6":
+        rpe_variant = "a6"
+        rpe_channels = 6
+        configure_rpe("a6", rpe_alpha)
+    elif arch_variant in ("a9a", "a9b"):
+        rpe_variant = arch_variant
+        rpe_channels = 12
+        configure_rpe(arch_variant, rpe_alpha)
+    out_prefix = experiment_out_prefix(arch_variant)
 
     fraction = parse_data_fraction()
     epochs = args.epochs if args.epochs is not None else parse_epochs()
@@ -1313,7 +1743,7 @@ def main() -> None:
     )
     device = torch.device(args.device)
     out_dir = (
-        Path(args.out) if args.out is not None else default_out_dir(fraction, variant=rpe_variant)
+        Path(args.out) if args.out is not None else default_out_dir(fraction, variant=arch_variant)
     )
     out_dir.mkdir(parents=True, exist_ok=True)
     scales = dict(DEFAULT_SUPERVISED_SCALES)
@@ -1331,20 +1761,24 @@ def main() -> None:
         f"(DATA_FRACTION={fraction}). Train disjoint from valid; test N/N-1/N-2 untouched.",
         flush=True,
     )
-    if rpe_variant == "a4":
+    print(
+        f"[piggn] experiment_tag={arch_flags.experiment_tag or 'v1.0'}  "
+        f"arch_variant={arch_variant}  rpe_key={rpe_key}  "
+        f"k_layers={arch_flags.k_layers}  "
+        f"out {out_prefix}_f* (isolated resume stem).",
+        flush=True,
+    )
+    if arch_variant == "a4":
         print(
-            f"[piggn] experiment_tag={A4_EXPERIMENT_TAG}  rpe_variant=a4 (sqrt_gram)  "
-            "raw 6-ch equal-family Σ^{{-1}}: Z / (ZᴴZ)^{{1/2}} / (ZZᴴ)^{{1/2}} — "
-            f"out {A4_OUT_PREFIX}_f* (no legacy / A5 resume fallback).",
+            f"[piggn] A4 baseline: raw 6-ch equal-family Σ^{{-1}} — {A4_OUT_PREFIX}_f*",
             flush=True,
         )
-    elif rpe_variant == "a5":
+    elif arch_variant == "a5":
         print(
-            f"[piggn] experiment_tag={A5_EXPERIMENT_TAG}  rpe_variant=a5 (sigma_mhalf)  "
-            "raw 6-ch equal-family Σ^{{-1/2}} on VI/II/VV — "
-            f"out {A5_OUT_PREFIX}_f* (no legacy / A4 resume fallback).",
+            f"[piggn] A5 baseline (3L): raw 6-ch equal-family Σ^{{-1/2}} — {A5_OUT_PREFIX}_f*",
             flush=True,
         )
+    print(f"[piggn] combine-later note: {COMBINE_LATER_NOTES[:120]}…", flush=True)
     micro_batch = (
         args.micro_batch
         if args.micro_batch is not None
@@ -1355,9 +1789,13 @@ def main() -> None:
         f"device={device}  epochs={epochs}  seeds={seeds}  "
         f"batch_size={batch_size}  micro_batch={micro_batch}  "
         f"lambda_physics={args.lambda_physics}  "
-        f"rpe_variant={rpe_variant} rpe_channels={rpe_channels} rpe_alpha={rpe_alpha:g}",
+        f"arch_variant={arch_variant} rpe_variant={rpe_variant} "
+        f"rpe_channels={rpe_channels} rpe_alpha={rpe_alpha:g} "
+        f"k_layers={arch_flags.k_layers}",
         flush=True,
     )
+    n_params = PiGnnGritV10.count_parameters_for_arch(arch_variant)
+    print(f"[piggn] param_count({arch_variant})={n_params:,}", flush=True)
     print(f"[piggn] out → {out_dir.resolve()}  resume={'on' if allow_resume else 'off'}", flush=True)
     if not allow_resume:
         print(
@@ -1367,10 +1805,10 @@ def main() -> None:
             "only spectral RPE tensors are variant-specific.",
             flush=True,
         )
-    if allow_resume and is_isolated_rpe_variant(rpe_variant):
+    if allow_resume and is_isolated_arch_variant(arch_variant):
         print(
             f"[piggn] resume searches only {out_prefix}_f* "
-            "(never legacy …_pfdelta or other RPE experiment stems).",
+            "(never legacy …_pfdelta or other experiment stems).",
             flush=True,
         )
     elif allow_resume:
@@ -1397,6 +1835,8 @@ def main() -> None:
         rpe_variant=rpe_variant,
         rpe_alpha=rpe_alpha,
         rpe_channels=rpe_channels,
+        arch_variant=arch_variant,
+        k_layers=arch_flags.k_layers,
     )
 
     print("[piggn] resolving PFDelta data root (imports train_tpgt_task11)…", flush=True)
@@ -1424,7 +1864,7 @@ def main() -> None:
         flush=True,
     )
 
-    # A1/A2/A3: fit μ,s on train topologies; A0/A4/A5: raw (no std).
+    # A1/A2/A3/A6: fit μ,s on train topologies; A0/A4/A5/A9: raw (no std).
     rpe_norm = fit_rpe_norm_from_split(
         train_split, rpe_variant=rpe_variant, rpe_alpha=rpe_alpha
     )
@@ -1443,15 +1883,60 @@ def main() -> None:
         rpe_norm=rpe_norm,
         rpe_variant=rpe_variant,
         rpe_alpha=rpe_alpha,
+        edge_raw_dim=arch_flags.edge_raw_dim,
+        complete_edges=arch_flags.complete_edges,
     )
+    train_cache.arch_variant = arch_variant  # type: ignore[attr-defined]
     val_cache = GraphTopologyCache(
         val_split,
         device,
         rpe_norm=rpe_norm,
         rpe_variant=rpe_variant,
         rpe_alpha=rpe_alpha,
+        edge_raw_dim=arch_flags.edge_raw_dim,
+        complete_edges=arch_flags.complete_edges,
     )
+    val_cache.arch_variant = arch_variant  # type: ignore[attr-defined]
+    # A12: fit branch Δθ scale on train; store on cache for train_one_seed.
+    gamma_theta = float(arch_flags.gamma_theta_default)
+    dtheta_scale = 0.1
+    if arch_flags.branch_dtheta_loss:
+        static0 = train_cache.static_at(int(train_split.network_index[0].item()))
+        assert train_cache._target is not None
+        dtheta_scale = fit_branch_dtheta_scale(
+            train_cache._target, static0.edge_index, static0.num_buses
+        )
+        print(
+            f"[piggn] A12 dtheta_scale={dtheta_scale:.4g} gamma_theta={gamma_theta:g}",
+            flush=True,
+        )
+    train_cache.dtheta_scale = dtheta_scale  # type: ignore[attr-defined]
+    train_cache.gamma_theta = gamma_theta  # type: ignore[attr-defined]
+    val_cache.dtheta_scale = dtheta_scale  # type: ignore[attr-defined]
+    val_cache.gamma_theta = gamma_theta  # type: ignore[attr-defined]
     _log_rpe_build_diagnostics(train_cache, rpe_norm, out_dir=out_dir)
+
+    # Train/valid contamination check (separate parquet folders; fraction is a prefix of each).
+    try:
+        from piggn_grit_v10.diag_verify import train_valid_disjoint_report
+
+        contam = train_valid_disjoint_report(train_cache, val_cache)
+        print(
+            f"[piggn] contamination check: n_train={contam['n_train']} n_valid={contam['n_valid']} "
+            f"same_object={contam['same_split_object']} identical_fp={contam['identical_fingerprint']} "
+            f"pass_disjoint={contam['pass_disjoint']}",
+            flush=True,
+        )
+        print(f"[piggn]   {contam.get('note', '')}", flush=True)
+        (out_dir / "contamination_check.json").write_text(
+            json.dumps(contam, indent=2), encoding="utf-8"
+        )
+        if not contam.get("pass_disjoint", False):
+            raise RuntimeError(
+                "train/valid contamination check failed — refuse to train on overlapping pools"
+            )
+    except ImportError:
+        print("[piggn] contamination check skipped (diag_verify import failed)", flush=True)
 
     # Spec §12: supervised scales from train unknown-slot std (not hardcoded guesses).
     assert train_cache._target is not None
@@ -1488,6 +1973,9 @@ def main() -> None:
         rpe_norm,
         rpe_variant=rpe_variant,
         rpe_alpha=rpe_alpha,
+        edge_raw_dim=arch_flags.edge_raw_dim,
+        complete_edges=arch_flags.complete_edges,
+        arch_variant=arch_variant,
     )
     print(
         f"[piggn] test categories ready: {list(test_caches)}  "
