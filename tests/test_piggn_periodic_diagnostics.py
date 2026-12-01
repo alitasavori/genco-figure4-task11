@@ -29,6 +29,7 @@ from piggn_grit_v10.rpe import (  # noqa: E402
 )
 from piggn_grit_v10.rpe_ablation import (  # noqa: E402
     collect_rpe_channel_ablation,
+    collect_rpe_mean_replacement_ablation,
     format_rpe_effectiveness_diagnostics,
     pair_encoder_input_weight_norms,
 )
@@ -109,7 +110,32 @@ def tiny_caches(tmp_path_factory):
     return cache, cache
 
 
-def test_rpe_ablation_all_channels(tiny_caches):
+def test_rpe_mean_replacement_ablation(tiny_caches):
+    cache, _ = tiny_caches
+    configure_rpe("a2")
+    from piggn_grit_v10.model import PiGnnGritConfig
+
+    model = PiGnnGritV10(PiGnnGritConfig(rpe_dim=12))
+    model.eval()
+    indices = np.arange(min(4, cache.split.count), dtype=np.int64)
+    baseline, rows, joint = collect_rpe_mean_replacement_ablation(
+        model, cache, indices, eval_batch=2, lambda_physics=1.0
+    )
+    assert len(rows) == 12
+    assert "pbl_mean" in baseline
+    assert "L_phys_mse" in baseline
+    assert "channel_std" in rows[0]
+    assert "first_linear_rms_contrib" in rows[0]
+    assert abs(baseline["total_loss"] - (baseline["state_mse"] + baseline["L_phys_mse"])) < 1e-6
+    assert any(r["name"] == "VI_both" for r in joint)
+    weights = pair_encoder_input_weight_norms(model, cache=cache)
+    text = format_rpe_effectiveness_diagnostics(weights, baseline, rows)
+    assert "MEAN-REPLACEMENT" in text
+    assert "Z_dom_Re" in text
+    assert "L_sup+λL_phys" in text
+
+
+def test_rpe_zero_ablation_still_available(tiny_caches):
     cache, _ = tiny_caches
     configure_rpe("a2")
     from piggn_grit_v10.model import PiGnnGritConfig
@@ -121,16 +147,8 @@ def test_rpe_ablation_all_channels(tiny_caches):
         model, cache, indices, eval_batch=2, lambda_physics=1.0
     )
     assert len(rows) == 12
-    assert "pbl_mean" in baseline
-    assert "L_phys_mse" in baseline
     assert "channel_l2" in rows[0]
-    # total_loss must be L_sup + λ L_phys, not an alias of state_mse.
-    assert abs(baseline["total_loss"] - (baseline["state_mse"] + baseline["L_phys_mse"])) < 1e-6
-    weights = pair_encoder_input_weight_norms(model, cache=cache)
-    text = format_rpe_effectiveness_diagnostics(weights, baseline, rows)
-    assert "zero-ablation" in text
-    assert "Z_dom_Re" in text
-    assert "L_sup+λL_phys" in text
+    assert "pbl_mean" in baseline
 
 
 def test_periodic_diagnostics_schema(tiny_caches, tmp_path):

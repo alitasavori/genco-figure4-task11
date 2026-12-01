@@ -648,7 +648,7 @@ def train_one_seed(
         f"[piggn] every {CHECKPOINT_EVERY} epochs: val PBL + test PBL + "
         f"figure4_task1.1_piggn*.png"
         + (
-            f" + Edge/RPE zero-ablation (all {rpe_dim} channels, one-by-one)"
+            f" + Edge/RPE mean-replacement ablation (all {rpe_dim} channels + joint groups)"
             if rpe_ablate_on
             else " (RPE ablation OFF)"
         )
@@ -913,7 +913,7 @@ def train_one_seed(
                 )
             except Exception as exc:  # noqa: BLE001 — plots must not abort training
                 print(f"[piggn] val PBL curve skipped: {exc}", flush=True)
-            # TPGT parity: zero-ablate every RPE channel on checkpoint epochs
+            # Mean-replacement RPE ablation on checkpoint epochs (not zero-ablation).
             # (every CHECKPOINT_EVERY), even when other debug is off.
             if val_cache is not None and wants_rpe_ablation(default=True):
                 try:
@@ -930,7 +930,7 @@ def train_one_seed(
                         lambda_physics=float(lambda_physics),
                     )
                 except Exception as exc:  # noqa: BLE001 — ablation must not abort training
-                    print(f"[piggn] RPE zero-ablation skipped: {exc}", flush=True)
+                    print(f"[piggn] RPE mean-replacement ablation skipped: {exc}", flush=True)
             _maybe_periodic(epoch)
             if test_caches:
                 try:
@@ -1253,12 +1253,12 @@ def main() -> None:
     p.add_argument(
         "--no-rpe-ablation",
         action="store_true",
-        help="Skip Edge/RPE channel zero-ablation on checkpoint epochs",
+        help="Skip Edge/RPE mean-replacement ablation on checkpoint epochs",
     )
     p.add_argument(
         "--rpe-ablation",
         action="store_true",
-        help="Force-enable RPE zero-ablation (default ON)",
+        help="Force-enable RPE mean-replacement ablation (default ON)",
     )
     args = p.parse_args()
     if args.skip_periodic_diagnostics:
